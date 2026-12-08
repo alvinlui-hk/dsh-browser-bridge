@@ -1,6 +1,6 @@
 {
   "name": "@alvinlui-hk/dsh-browser-bridge",
-  "version": "2.2.3",
+  "version": "2.3.0",
   "type": "module",
   "description": "Let DeepSeek Harness agents read and control the web page open in the right Sidebar Browser tab (Desktop webview: full read/act/screenshot; Web iframe: same-origin read + navigation).",
   "license": "MIT",
@@ -29,13 +29,15 @@
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
-    "./icon": "./icon.svg"
+    "./icon": "./icon.svg",
+    "./locale/*.json": "./locale/*.json"
   },
   "files": [
     "index.js",
     "client.js",
     "cordis.patch.yml",
     "icon.svg",
+    "locale/*.json",
     "README.md"
   ],
   "dsh": {

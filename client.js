@@ -65,18 +65,37 @@ window.__ModuleLoader__.load({
     }
 
     const isVisible = (el) => {
-      if (!el.isConnected) return false
+      if (!el || !el.isConnected) return false
       const rects = el.getClientRects()
       if (rects.length === 0 || el.offsetWidth <= 0 || el.offsetHeight <= 0) return false
-      // A hidden webview can still report its own box. Walk the ancestor chain:
-      // display:none and visibility:hidden are the signals Electron's compositor
-      // actually follows, and neither is visible on the webview rect itself.
       const view = el.ownerDocument?.defaultView
+      if (view && view.innerWidth > 0 && view.innerHeight > 0) {
+        const box = el.getBoundingClientRect()
+        if (box.width <= 0 || box.height <= 0) return false
+        if (box.right <= 0 || box.bottom <= 0 || box.left >= view.innerWidth || box.top >= view.innerHeight) return false
+      }
+      // A hidden webview can still report its own box. Walk the ancestor chain:
+      // display:none, visibility:hidden, content-visibility:hidden, and 0px
+      // clipped wrappers are signals Electron's compositor follows, and none is
+      // visible on the webview rect itself.
       for (let node = el; node instanceof Element; node = node.parentElement) {
         if (node.hidden || node.getAttribute('aria-hidden') === 'true' || node.hasAttribute('inert')) return false
         if (view && typeof view.getComputedStyle === 'function') {
           const style = view.getComputedStyle(node)
-          if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false
+          if (
+            style.display === 'none' ||
+            style.visibility === 'hidden' ||
+            style.visibility === 'collapse' ||
+            style.contentVisibility === 'hidden' ||
+            (style.opacity !== '' && Number.parseFloat(style.opacity) === 0)
+          ) {
+            return false
+          }
+          if (node !== el) {
+            const clipX = style.overflowX === 'hidden' || style.overflowX === 'clip' || style.overflow === 'hidden' || style.overflow === 'clip'
+            const clipY = style.overflowY === 'hidden' || style.overflowY === 'clip' || style.overflow === 'hidden' || style.overflow === 'clip'
+            if ((clipX && node.clientWidth <= 1) || (clipY && node.clientHeight <= 1)) return false
+          }
         }
       }
       return true
@@ -173,25 +192,86 @@ window.__ModuleLoader__.load({
     const TITLE_TAG = '__dshbb__'
 
     const buildEnvelopeCode = (nonce, expression) => `(async () => {
-  const nonce = '${nonce}'
-  const flag = '__dshbb_done_' + nonce
-  if (window[flag]) return { __dshbb: nonce }
+  const nonce = ${JSON.stringify(nonce)}
+  const slot = '__dshbb_out_' + nonce
+  if (window[slot]) return window[slot]
+  const safeSerialize = function (val) {
+    if (val === undefined || typeof val === 'function' || typeof val === 'symbol') return 'null'
+    try {
+      if (typeof Node === 'function' && val instanceof Node) {
+        return JSON.stringify({ nodeType: val.nodeType, nodeName: val.nodeName, id: val.id || undefined, text: (val.textContent || '').trim().slice(0, 200) })
+      }
+      const fast = JSON.stringify(val)
+      return typeof fast === 'string' ? fast : 'null'
+    } catch (err) {
+      const stack = []
+      const fallback = JSON.stringify(val, function (_k, v) {
+        if (typeof v === 'bigint') return String(v)
+        if (typeof v === 'function' || typeof v === 'symbol') return undefined
+        if (v && typeof v === 'object') {
+          while (stack.length > 0 && stack[stack.length - 1] !== this) stack.pop()
+          if (stack.includes(v)) return '[Circular]'
+          stack.push(v)
+          if (typeof Node === 'function' && v instanceof Node) {
+            return { nodeType: v.nodeType, nodeName: v.nodeName, id: v.id || undefined, text: (v.textContent || '').trim().slice(0, 200) }
+          }
+        }
+        return v
+      })
+      return typeof fallback === 'string' ? fallback : 'null'
+    }
+  }
+  let out
   try {
-    const __value = await (${expression})
-    const __json = JSON.stringify(__value === undefined ? null : __value)
-    const __bytes = new TextEncoder().encode(__json)
-    let __bin = ''
-    for (const __b of __bytes) __bin += String.fromCharCode(__b)
-    const __payload = '${TITLE_TAG}${nonce}:' + btoa(__bin)
-    document.title = __payload.length <= 480000 ? __payload : '${TITLE_TAG}${nonce}:ERR:' + encodeURIComponent('result too large for the title channel; lower maxChars')
-    try { window[flag] = true } catch (e) {}
-    return { __dshbb: nonce, value: __value === undefined ? null : __value }
+    const __value = await (\n${expression}\n)
+    out = { __dshbb: nonce, json: safeSerialize(__value) }
   } catch (e) {
     const __msg = e && e.message ? e.message : String(e)
-    document.title = '${TITLE_TAG}${nonce}:ERR:' + encodeURIComponent(__msg)
-    try { window[flag] = true } catch (e2) {}
-    return { __dshbb: nonce, error: __msg }
+    out = { __dshbb: nonce, error: __msg }
   }
+  try {
+    Object.defineProperty(window, slot, { value: out, configurable: true, enumerable: false, writable: true })
+    setTimeout(function () { try { delete window[slot] } catch (e) {} }, 10000)
+  } catch (e) {}
+  return out
+})()`
+
+    const buildTitleParkCode = (nonce) => `(() => {
+  const nonce = ${JSON.stringify(nonce)}
+  const slot = '__dshbb_out_' + nonce
+  const out = window[slot]
+  const prevRaw = document.title || ''
+  const prev = prevRaw.startsWith('${TITLE_TAG}') ? '' : prevRaw
+  try {
+    Object.defineProperty(window, '__dshbb_prev_' + nonce, { value: prev, configurable: true, enumerable: false, writable: true })
+  } catch (e) {}
+  if (!out) {
+    document.title = '${TITLE_TAG}' + nonce + ':ERR:' + encodeURIComponent('missing cached evaluation slot')
+    return null
+  }
+  if (typeof out.error === 'string') {
+    document.title = '${TITLE_TAG}' + nonce + ':ERR:' + encodeURIComponent(out.error)
+    return null
+  }
+  const __bytes = new TextEncoder().encode(typeof out.json === 'string' ? out.json : 'null')
+  let __bin = ''
+  const chunk = 8192
+  for (let i = 0; i < __bytes.length; i += chunk) {
+    __bin += String.fromCharCode.apply(null, __bytes.subarray(i, i + chunk))
+  }
+  const __payload = '${TITLE_TAG}' + nonce + ':' + btoa(__bin)
+  document.title = __payload.length <= 480000 ? __payload : '${TITLE_TAG}' + nonce + ':ERR:' + encodeURIComponent('result too large for the title channel; lower maxChars')
+  return null
+})()`
+
+    const buildTitleRestoreCode = (nonce, fallbackTitle) => `(() => {
+  const nonce = ${JSON.stringify(nonce)}
+  const marker = '${TITLE_TAG}' + nonce + ':'
+  const prevKey = '__dshbb_prev_' + nonce
+  const slot = '__dshbb_out_' + nonce
+  const prev = typeof window[prevKey] === 'string' ? window[prevKey] : ${JSON.stringify(fallbackTitle)}
+  try { delete window[prevKey]; delete window[slot] } catch (e) {}
+  if ((document.title || '').startsWith(marker)) document.title = prev
 })()`
 
     const decodeTitlePayload = (raw, nonce) => {
@@ -222,11 +302,14 @@ window.__ModuleLoader__.load({
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
     /**
-     * Evaluate `code` inside the frame with exactly ONE execution, on every
-     * Electron build: the code returns a nonce envelope through the normal
-     * channel when the build relays values, and simultaneously parks the
-     * result in the page title for builds whose value relay drops it. The
-     * nonce means a page can never forge a payload and a re-run always no-ops.
+     * Evaluate `code` inside the frame with strictly ONE execution:
+     * - Normal Electron builds relay the plain `{ __dshbb, json }` envelope
+     *   directly without ever touching `document.title` (zero tab-title flicker,
+     *   zero title clobbering after click/navigation, single IPC round-trip).
+     * - If an Electron build drops resolved values, `buildTitleParkCode` parks
+     *   the already-computed `window['__dshbb_out_' + nonce]` slot into
+     *   `document.title` without re-running `code`, and restores the title only
+     *   if it still holds our marker.
      */
     const evalInFrame = async (el, code, diag) => {
       const kind = kindOf(el)
@@ -236,19 +319,12 @@ window.__ModuleLoader__.load({
         }
         return await withFrameQueue(el, async () => {
           const nonce = Math.random().toString(36).slice(2, 12) + Date.now().toString(36)
-          // Capture BEFORE any code runs: the envelope parks its payload in
-          // document.title, so the original must be read first or the
-          // "restore" would restore the payload itself. A title that already
-          // starts with the tag is stale pollution from an older build —
-          // restoring it would just propagate garbage, so it restores ''.
           const originalTitleRaw = getTitle(el)
           const originalTitle =
             typeof originalTitleRaw === 'string' && !originalTitleRaw.startsWith(TITLE_TAG)
               ? originalTitleRaw
               : ''
           let decoded
-          let relay = null
-          let titleRaw
           let failure = null
           let direct
           try {
@@ -257,35 +333,43 @@ window.__ModuleLoader__.load({
             failure = error instanceof Error ? error : new Error(String(error))
           }
           if (failure === null && direct && typeof direct === 'object' && direct.__dshbb === nonce) {
-            relay = 'direct'
-            if (direct.error) failure = new Error('page evaluation failed: ' + direct.error)
-            else decoded = direct.value
-          } else if (failure === null) {
-            // This build drops resolved values: the code above already ran once
-            // and parked its payload in document.title — read it back.
-            relay = 'title-channel'
-            const deadline = Date.now() + 2500
-            while (Date.now() < deadline) {
-              titleRaw = getTitle(el)
+            if (diag) diag.relay = 'direct'
+            if (typeof direct.error === 'string') {
+              failure = new Error('page evaluation failed: ' + direct.error)
+            } else {
               try {
-                decoded = decodeTitlePayload(titleRaw, nonce)
-                failure = null
-              } catch (error) {
-                // A matched payload that fails to decode is definitive.
-                decoded = undefined
-                failure = error
-                break
+                decoded = typeof direct.json === 'string' ? JSON.parse(direct.json) : null
+              } catch (parseErr) {
+                failure = parseErr instanceof Error ? parseErr : new Error(String(parseErr))
               }
-              if (decoded !== undefined) break
-              await sleep(60)
             }
+          } else if (failure === null) {
+            if (diag) diag.relay = 'title-channel'
+            await el.executeJavaScript(buildTitleParkCode(nonce), false).catch((err) => {
+              failure = err instanceof Error ? err : new Error(String(err))
+            })
+            if (failure === null) {
+              const deadline = Date.now() + 2500
+              while (Date.now() < deadline) {
+                const titleRaw = getTitle(el)
+                try {
+                  decoded = decodeTitlePayload(titleRaw, nonce)
+                  failure = null
+                } catch (error) {
+                  decoded = undefined
+                  failure = error instanceof Error ? error : new Error(String(error))
+                  break
+                }
+                if (decoded !== undefined) break
+                await sleep(60)
+              }
+            }
+            await el.executeJavaScript(buildTitleRestoreCode(nonce, originalTitle), false).catch(() => {})
           }
-          const restoreTo = originalTitle
-          await el.executeJavaScript(`document.title = ${JSON.stringify(restoreTo)}`, false).catch(() => {})
           if (failure !== null) throw failure
           if (decoded === undefined) {
             throw new Error(
-              `browser-bridge: title relay did not answer; diag=${JSON.stringify(diag ?? {})}`,
+              `browser-bridge: evaluation relay did not answer; diag=${JSON.stringify(diag ?? {})}`,
             )
           }
           return decoded
@@ -316,20 +400,56 @@ window.__ModuleLoader__.load({
 
     // ── page-side code builders (evaluated inside the page) ────────────────
 
-    // HTML -> readable markdown, enough for articles and data pages: headings,
-    // links, lists, tables, and JSON-LD blocks. Not a full renderer.
+    // HTML -> readable markdown, skipping hidden subtrees and preserving alt text
+    // and current form values so agents see the actual live state of the page.
     const markdownCode = `(function () {
   var skip = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1, SVG: 1 }
   var out = []
+  var isHiddenEl = function (node) {
+    if (node.hidden || node.getAttribute('aria-hidden') === 'true' || node.hasAttribute('inert')) return true
+    if (node.tagName === 'DIALOG' && !node.open) return true
+    if (typeof getComputedStyle === 'function') {
+      var st = getComputedStyle(node)
+      if (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse' || st.contentVisibility === 'hidden') return true
+    }
+    return false
+  }
   var walk = function (node) {
     if (node.nodeType === 3) {
       var text = (node.textContent || '').replace(/\\s+/g, ' ')
       if (text.trim()) out.push(text)
       return
     }
-    if (node.nodeType !== 1 || skip[node.tagName]) return
+    if (node.nodeType !== 1 || skip[node.tagName] || isHiddenEl(node)) return
     var tag = node.tagName
     if (tag === 'BR') { out.push('\\n'); return }
+    if (tag === 'IMG') {
+      var alt = (node.getAttribute('alt') || '').trim()
+      if (alt) out.push('[' + alt + ']')
+      return
+    }
+    if (tag === 'INPUT') {
+      var it = String(node.getAttribute('type') || 'text').toLowerCase()
+      if (it === 'hidden') return
+      if (it === 'checkbox' || it === 'radio') {
+        out.push(node.checked ? '[x] ' : '[ ] ')
+        return
+      }
+      var iv = typeof node.value === 'string' && node.value ? node.value : (node.getAttribute('placeholder') || '')
+      if (iv) out.push('[' + it + ': ' + iv.slice(0, 120) + ']')
+      return
+    }
+    if (tag === 'TEXTAREA') {
+      var tv = typeof node.value === 'string' && node.value ? node.value : (node.getAttribute('placeholder') || '')
+      if (tv) out.push('[textarea: ' + tv.slice(0, 200) + ']')
+      return
+    }
+    if (tag === 'SELECT') {
+      var opt = node.selectedOptions && node.selectedOptions[0]
+      var sv = opt ? (opt.textContent || opt.value || '').trim() : (node.value || '')
+      if (sv) out.push('[select: ' + sv.slice(0, 120) + ']')
+      return
+    }
     var heading = /^H([1-6])$/.exec(tag)
     if (heading) out.push('\\n\\n' + '#'.repeat(Number(heading[1])) + ' ')
     else if (tag === 'P' || tag === 'DIV' || tag === 'SECTION' || tag === 'ARTICLE' || tag === 'LI' || tag === 'TR') out.push('\\n')
@@ -351,6 +471,94 @@ window.__ModuleLoader__.load({
   return md
 })()`
 
+    const elementsCode = `(function () {
+  var sel = 'a[href],button,input,textarea,select,summary,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="option"],[role="checkbox"],[role="radio"],[role="switch"],[role="combobox"],[role="searchbox"],[role="textbox"],[contenteditable="true"],[contenteditable=""]'
+  var nodes = Array.from((document.body || document).querySelectorAll(sel))
+  var refs = [null]
+  var lines = []
+  var clean = function (s) { return String(s || '').replace(/\\s+/g, ' ').trim() }
+  var isShown = function (el) {
+    if (!el.isConnected || el.getClientRects().length === 0) return false
+    for (var n = el; n && n.nodeType === 1; n = n.parentElement) {
+      if (n.hidden || n.getAttribute('aria-hidden') === 'true' || n.hasAttribute('inert')) return false
+      if (n.tagName === 'DIALOG' && !n.open) return false
+      if (typeof getComputedStyle === 'function') {
+        var st = getComputedStyle(n)
+        if (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse' || st.contentVisibility === 'hidden') return false
+        if (st.opacity !== '' && parseFloat(st.opacity) === 0) return false
+      }
+    }
+    return true
+  }
+  var labelOf = function (el) {
+    var aria = clean(el.getAttribute('aria-label'))
+    if (aria) return aria
+    var by = clean(el.getAttribute('aria-labelledby'))
+    if (by) {
+      var parts = by.split(/\\s+/).map(function (id) { var t = document.getElementById(id); return t ? clean(t.textContent) : '' }).filter(Boolean)
+      if (parts.length) return parts.join(' ')
+    }
+    if (el.id && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT')) {
+      try {
+        var lbl = document.querySelector('label[for=' + JSON.stringify(el.id) + ']')
+        if (lbl) { var lt = clean(lbl.textContent); if (lt) return lt }
+      } catch (e) {}
+    }
+    var wrapLbl = el.closest && el.closest('label')
+    if (wrapLbl && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT')) {
+      var wt = clean(wrapLbl.textContent)
+      if (wt) return wt
+    }
+    var tag = el.tagName
+    if (tag === 'INPUT') {
+      var it = String(el.getAttribute('type') || 'text').toLowerCase()
+      if (it === 'submit' || it === 'button' || it === 'reset') {
+        var iv = clean(el.value)
+        if (iv) return iv
+      }
+    }
+    var ph = clean(el.getAttribute('placeholder')) || clean(el.getAttribute('title')) || clean(el.getAttribute('alt')) || clean(el.getAttribute('name'))
+    var txt = tag === 'SELECT' ? '' : clean(el.innerText || el.textContent)
+    return txt || ph || ''
+  }
+  for (var i = 0; i < nodes.length; i++) {
+    var el = nodes[i]
+    var tag = el.tagName.toLowerCase()
+    var itype = tag === 'input' ? String(el.getAttribute('type') || 'text').toLowerCase() : ''
+    if (tag === 'input' && itype === 'hidden') continue
+    if (!isShown(el)) continue
+    var idx = refs.length
+    refs.push(el)
+    var role = clean(el.getAttribute('role'))
+    var kind = tag === 'input' ? 'input[' + itype + ']' : (role && tag === 'div' || role && tag === 'span' ? role : tag + (role && role !== tag ? '[' + role + ']' : ''))
+    var label = labelOf(el).slice(0, 100)
+    var extras = []
+    if (tag === 'a') {
+      var href = clean(el.getAttribute('href'))
+      if (href && !href.startsWith('javascript:')) extras.push('-> ' + href.slice(0, 100))
+    } else if (tag === 'input' && (itype === 'checkbox' || itype === 'radio')) {
+      extras.push(el.checked ? '[checked]' : '[unchecked]')
+    } else if (tag === 'input' || tag === 'textarea') {
+      if (typeof el.value === 'string' && el.value.length > 0) extras.push('value=' + JSON.stringify(el.value.slice(0, 80)))
+    } else if (tag === 'select') {
+      var sopt = el.selectedOptions && el.selectedOptions[0]
+      var cur = sopt ? clean(sopt.textContent) || el.value : el.value
+      extras.push('value=' + JSON.stringify(String(cur || '').slice(0, 60)))
+    } else if (el.isContentEditable) {
+      var ct = clean(el.textContent)
+      if (ct) extras.push('value=' + JSON.stringify(ct.slice(0, 80)))
+    }
+    if (el.getAttribute('aria-checked') === 'true') extras.push('[checked]')
+    if (el.getAttribute('aria-expanded') === 'true') extras.push('[expanded]')
+    if (el.disabled || el.getAttribute('aria-disabled') === 'true') extras.push('[disabled]')
+    lines.push('[@' + idx + '] ' + kind + (label ? ' ' + JSON.stringify(label) : '') + (extras.length ? ' ' + extras.join(' ') : ''))
+  }
+  try {
+    Object.defineProperty(window, '__dshbb_refs', { value: refs, configurable: true, enumerable: false, writable: true })
+  } catch (e) {}
+  return lines.length ? lines.join('\\n') : '(no visible interactive elements)'
+})()`
+
     const htmlCode = `(function () {
   var root = document.documentElement
   if (!root) return ''
@@ -362,17 +570,19 @@ window.__ModuleLoader__.load({
     const readCode = (maxChars, mode) => `(async () => {
   const d = document
   const body = d.body
-  const full = body && typeof body.innerText === 'string' ? body.innerText : ''
   const rawTitle = d.title || ''
   const mode = ${JSON.stringify(mode)}
-  let content = full
+  let content = ''
   if (mode === 'markdown') content = ${markdownCode}
   else if (mode === 'html') content = ${htmlCode}
+  else if (mode === 'elements') content = ${elementsCode}
+  else content = body && typeof body.innerText === 'string' ? body.innerText : ''
+  const str = String(content == null ? '' : content)
   return {
     url: d.location ? String(d.location.href) : null,
     title: rawTitle.startsWith('__dshbb__') ? '' : rawTitle,
-    text: String(content == null ? '' : content).slice(0, ${maxChars}),
-    totalTextLength: String(content == null ? '' : content).length,
+    text: str.slice(0, ${maxChars}),
+    totalTextLength: str.length,
     readyState: d.readyState,
     scrollY: Math.round(scrollY || 0),
     scrollHeight: Math.round(((d.scrollingElement || d.documentElement) || {}).scrollHeight || 0),
@@ -380,29 +590,109 @@ window.__ModuleLoader__.load({
   }
 })()`
 
+    const resolveSelectorHelper = `const resolveNodes = function (sel) {
+    const refMatch = /^@(\\d+)$/.exec(String(sel || '').trim())
+    if (refMatch) {
+      const refs = window.__dshbb_refs
+      if (!Array.isArray(refs)) return { error: 'no @ref table in this page yet — run browser_read with mode "elements" first' }
+      const node = refs[Number(refMatch[1])]
+      if (!node) return { error: 'unknown element ref ' + sel + ' — run browser_read with mode "elements" for current refs' }
+      if (!node.isConnected) return { error: 'element ref ' + sel + ' is stale (removed from DOM) — run browser_read with mode "elements" again' }
+      return { nodes: [node] }
+    }
+    try {
+      return { nodes: Array.from(document.querySelectorAll(sel)) }
+    } catch (e) {
+      return { error: 'invalid selector: ' + (e && e.message ? e.message : String(e)) }
+    }
+  }
+  const isNodeShown = function (node) {
+    if (!node || !node.isConnected) return false
+    if (node !== document.body && node.getClientRects().length === 0) return false
+    for (let cur = node; cur && cur.nodeType === 1; cur = cur.parentElement) {
+      if (cur.hidden || cur.getAttribute('aria-hidden') === 'true' || cur.hasAttribute('inert')) return false
+      if (typeof getComputedStyle === 'function') {
+        const st = getComputedStyle(cur)
+        if (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse' || st.contentVisibility === 'hidden') return false
+        if (st.opacity !== '' && parseFloat(st.opacity) === 0) return false
+      }
+    }
+    return true
+  }
+  const nodeSearchText = function (node) {
+    const parts = []
+    const txt = (node.innerText || node.textContent || '').replace(/\\s+/g, ' ').trim()
+    if (txt) parts.push(txt)
+    if (node.tagName === 'INPUT' && typeof node.value === 'string' && node.value.trim()) parts.push(node.value.trim())
+    for (const attr of ['aria-label', 'title', 'placeholder', 'alt']) {
+      const v = (node.getAttribute && node.getAttribute(attr) || '').trim()
+      if (v) parts.push(v)
+    }
+    return parts.join(' ').toLowerCase()
+  }`
+
     const clickCode = (selector, text, index, x, y) => `(async () => {
+  ${resolveSelectorHelper}
   let el = null
   const index = ${Number.isInteger(index) ? index : 'null'}
   const point = ${x !== null && y !== null ? `{ x: ${x}, y: ${y} }` : 'null'}
+  const selector = ${JSON.stringify(selector ?? null)}
+  const rawText = ${JSON.stringify(text ?? null)}
+  const needle = rawText ? rawText.replace(/\\s+/g, ' ').trim().toLowerCase() : ''
   if (point) {
     el = document.elementFromPoint(point.x, point.y)
     if (!el) return { found: false, error: 'no element at ' + point.x + ',' + point.y }
   }
-  ${selector ? `if (!el) { try { const all = Array.from(document.querySelectorAll(${JSON.stringify(selector)})); el = index === null ? all[0] : all[index]; if (!el && index !== null) return { found: false, error: 'selector matched ' + all.length + ' element(s); index ' + index + ' is out of range' } } catch (e) { return { found: false, error: 'invalid selector: ' + e.message } } }` : ''}
-  if (!el && ${JSON.stringify(text ?? null)}) {
-    const needle = ${JSON.stringify((text ?? '').toLowerCase())}
-    const candidates = Array.from((document.body || document).querySelectorAll('a,button,[role="button"],input[type="submit"],input[type="button"],summary,li,label,span,div,td,th,p,h1,h2,h3,h4,h5,h6'))
-    let best = null
-    let bestLength = Infinity
-    for (const candidate of candidates) {
-      if (candidate !== document.body && candidate.getClientRects().length === 0) continue
-      const own = Array.from(candidate.childNodes).filter(function (n) { return n.nodeType === 3 }).map(function (n) { return n.textContent || '' }).join(' ').trim().toLowerCase()
-      if (own && own.includes(needle) && own.length < bestLength) { best = candidate; bestLength = own.length }
+  if (!el && selector) {
+    const res = resolveNodes(selector)
+    if (res.error) return { found: false, error: res.error }
+    let matches = res.nodes
+    if (needle) {
+      matches = matches.filter(function (n) { return nodeSearchText(n).includes(needle) })
     }
-    el = best
+    if (index !== null) {
+      el = matches[index] || null
+      if (!el) {
+        return {
+          found: false,
+          error: (needle ? 'selector + text' : 'selector') + ' matched ' + matches.length + ' element(s); index ' + index + ' is out of range'
+        }
+      }
+    } else {
+      el = matches.find(isNodeShown) || matches[0] || null
+    }
+  }
+  if (!el && needle && !selector) {
+    const interactiveSel = 'a,button,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="option"],[role="checkbox"],[role="radio"],[role="switch"],input[type="submit"],input[type="button"],input[type="reset"],summary,label'
+    const fallbackSel = 'li,td,th,span,div,p,h1,h2,h3,h4,h5,h6'
+    const pickPool = function (sel) {
+      const raw = Array.from((document.body || document).querySelectorAll(sel)).filter(function (c) {
+        return isNodeShown(c) && nodeSearchText(c).includes(needle)
+      })
+      // Drop outer wrappers that merely enclose a deeper matching element in the same pool.
+      return raw.filter(function (c) {
+        return !raw.some(function (other) { return other !== c && c.contains(other) })
+      })
+    }
+    let pool = pickPool(interactiveSel)
+    if (pool.length === 0) pool = pickPool(fallbackSel)
+    if (index !== null) {
+      el = pool[index] || null
+      if (!el) return { found: false, error: 'text matched ' + pool.length + ' element(s); index ' + index + ' is out of range' }
+    } else if (pool.length > 0) {
+      let best = null
+      let bestScore = Infinity
+      for (const candidate of pool) {
+        const label = nodeSearchText(candidate)
+        const exact = label === needle ? 0 : 1000
+        const score = exact + label.length
+        if (score < bestScore) { best = candidate; bestScore = score }
+      }
+      el = best
+    }
   }
   if (!el) return { found: false }
-  try { el.scrollIntoView({ block: 'center' }) } catch (e) {}
+  try { el.scrollIntoView({ block: 'center', inline: 'nearest' }) } catch (e) {}
   let clickError = null
   try {
     if (typeof el.click === 'function') {
@@ -421,64 +711,130 @@ window.__ModuleLoader__.load({
     }
   } catch (e) { clickError = e && e.message ? e.message : String(e) }
   const rect = el.getBoundingClientRect()
-  const out = { found: true, tag: el.tagName, id: el.id || undefined, text: (el.textContent || '').trim().slice(0, 120), rect: { x: Math.round(rect.x), y: Math.round(rect.y), w: Math.round(rect.width), h: Math.round(rect.height) } }
+  const labelText = ((el.innerText || el.textContent || (el.tagName === 'INPUT' ? el.value : '') || el.getAttribute('aria-label') || '')).replace(/\\s+/g, ' ').trim().slice(0, 120)
+  const out = { found: true, tag: el.tagName, id: el.id || undefined, text: labelText || undefined, rect: { x: Math.round(rect.x), y: Math.round(rect.y), w: Math.round(rect.width), h: Math.round(rect.height) } }
   if (clickError) out.error = 'click failed: ' + clickError
   return out
 })()`
 
     const typeCode = (selector, text, clear, pressEnter) => `(async () => {
-  let el = null
-  try { el = document.querySelector(${JSON.stringify(selector)}) } catch (e) { return { found: false, error: 'invalid selector: ' + e.message } }
+  ${resolveSelectorHelper}
+  const res = resolveNodes(${JSON.stringify(selector)})
+  if (res.error) return { found: false, error: res.error }
+  const el = res.nodes.find(isNodeShown) || res.nodes[0] || null
   if (!el) return { found: false }
   const tag = el.tagName
+  if (el.disabled || el.getAttribute('aria-disabled') === 'true') {
+    return { found: true, tag: tag, error: 'target element is disabled' }
+  }
+  if (tag === 'SELECT') {
+    const wanted = ${JSON.stringify(text)}
+    const wantedLower = wanted.trim().toLowerCase()
+    const opts = Array.from(el.options || [])
+    const chosen =
+      opts.find(function (o) { return o.value === wanted }) ||
+      opts.find(function (o) { return (o.textContent || '').trim() === wanted.trim() }) ||
+      opts.find(function (o) { return o.value.toLowerCase() === wantedLower }) ||
+      opts.find(function (o) { return (o.textContent || '').trim().toLowerCase() === wantedLower }) ||
+      opts.find(function (o) { return (o.textContent || '').trim().toLowerCase().includes(wantedLower) })
+    if (!chosen) {
+      const sample = opts.slice(0, 12).map(function (o) { return JSON.stringify((o.textContent || '').trim() || o.value) }).join(', ')
+      return { found: true, tag: tag, error: 'no <option> matched ' + JSON.stringify(wanted) + (sample ? ' (available: ' + sample + ')' : '') }
+    }
+    el.focus()
+    el.value = chosen.value
+    chosen.selected = true
+    el.dispatchEvent(new Event('input', { bubbles: true, composed: true }))
+    el.dispatchEvent(new Event('change', { bubbles: true, composed: true }))
+    return { found: true, tag: tag, value: String(el.value || '').slice(0, 200) }
+  }
   const editable = el.isContentEditable === true
   const inputType = String(el.getAttribute('type') || 'text').toLowerCase()
   const typable = editable || tag === 'TEXTAREA' || (tag === 'INPUT' && !['checkbox','radio','button','submit','reset','image','file','range','color','hidden'].includes(inputType))
-  if (!typable) return { found: false, tag: tag, error: 'target has no text value (use browser_click for buttons, browser_evaluate for custom widgets)' }
+  if (!typable) return { found: false, tag: tag, error: 'target has no text value (use browser_click for buttons/checkboxes, browser_evaluate for custom widgets)' }
+  if (!editable && el.readOnly) return { found: true, tag: tag, error: 'target input is readOnly' }
+  const textToWrite = ${JSON.stringify(text)}
+  const shouldClear = ${clear ? 'true' : 'false'}
+  const beforeValue = editable ? (el.textContent || '') : String(el.value || '')
   el.focus()
   if (editable) {
     try {
       const sel = getSelection()
       const range = document.createRange()
       range.selectNodeContents(el)
+      if (!shouldClear) range.collapse(false)
       sel.removeAllRanges()
       sel.addRange(range)
-      if (${clear ? 'true' : 'false'}) document.execCommand('delete')
-      document.execCommand('insertText', false, ${JSON.stringify(text)})
+      if (shouldClear) document.execCommand('delete')
+      const ok = textToWrite.length === 0 ? true : document.execCommand('insertText', false, textToWrite)
+      if (!ok) {
+        el.textContent = (shouldClear ? '' : beforeValue) + textToWrite
+        try { el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, data: textToWrite, inputType: 'insertText' })) }
+        catch (e2) { el.dispatchEvent(new Event('input', { bubbles: true })) }
+      }
     } catch (e) {
       return { found: true, tag: el.tagName, error: 'insertText failed: ' + e.message }
     }
   } else {
     const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype
     const desc = Object.getOwnPropertyDescriptor(proto, 'value')
-    const current = typeof el.value === 'string' ? el.value : ''
-    const next = (${clear ? 'true' : 'false'} ? '' : current) + ${JSON.stringify(text)}
+    const next = (shouldClear ? '' : beforeValue) + textToWrite
     if (desc && desc.set) desc.set.call(el, next)
     else el.value = next
-    el.dispatchEvent(new Event('input', { bubbles: true }))
+    try {
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, data: textToWrite, inputType: shouldClear ? 'insertReplacementText' : 'insertText' }))
+    } catch (e) {
+      el.dispatchEvent(new Event('input', { bubbles: true }))
+    }
     el.dispatchEvent(new Event('change', { bubbles: true }))
   }
-  ${pressEnter ? `var keyInit = { bubbles: true, cancelable: true, key: 'Enter', code: 'Enter', keyCode: 13, which: 13 }
-  el.dispatchEvent(new KeyboardEvent('keydown', keyInit))
-  el.dispatchEvent(new KeyboardEvent('keypress', keyInit))
-  el.dispatchEvent(new KeyboardEvent('keyup', keyInit))` : ''}
-  const written = editable ? (el.textContent || '') : String(el.value || '')
-  if (!written.includes(${JSON.stringify(text)})) return { found: true, tag: el.tagName, error: 'typed, but the value did not change (the page may have rejected the input)' }
-  return { found: true, tag: el.tagName, value: written.slice(0, 200) }
+  // Verify BEFORE pressing Enter: chat composers and search boxes routinely
+  // clear their input on Enter, which previously caused a false error and
+  // tricked agents into submitting a duplicate message.
+  const writtenBeforeEnter = editable ? (el.textContent || '') : String(el.value || '')
+  const accepted =
+    textToWrite.length === 0
+      ? (!shouldClear || writtenBeforeEnter.length === 0)
+      : (writtenBeforeEnter.includes(textToWrite) || (writtenBeforeEnter !== beforeValue && writtenBeforeEnter.length > 0))
+  if (!accepted) {
+    return { found: true, tag: el.tagName, error: 'typed, but the value did not change (the page may have rejected the input)' }
+  }
+  ${pressEnter ? `const keyInit = { bubbles: true, cancelable: true, composed: true, key: 'Enter', code: 'Enter', keyCode: 13, which: 13 }
+  const kdNotCancelled = el.dispatchEvent(new KeyboardEvent('keydown', keyInit))
+  el.dispatchEvent(new KeyboardEvent('keypress', Object.assign({}, keyInit, { charCode: 13 })))
+  el.dispatchEvent(new KeyboardEvent('keyup', keyInit))
+  if (kdNotCancelled && tag === 'INPUT' && el.form && el.isConnected && String(el.value || '') === writtenBeforeEnter && typeof el.form.requestSubmit === 'function') {
+    try { el.form.requestSubmit() } catch (e) {}
+  }` : ''}
+  const finalValue = editable ? (el.textContent || '') : String(el.value || '')
+  return { found: true, tag: el.tagName, value: finalValue.slice(0, 200) }
 })()`
 
     const pressCode = (key) => `(async () => {
   const named = Object.assign(Object.create(null), {
-    enter: ['Enter', 'Enter', 13], tab: ['Tab', 'Tab', 9], escape: ['Escape', 'Escape', 27],
+    enter: ['Enter', 'Enter', 13], return: ['Enter', 'Enter', 13],
+    tab: ['Tab', 'Tab', 9], escape: ['Escape', 'Escape', 27], esc: ['Escape', 'Escape', 27],
     backspace: ['Backspace', 'Backspace', 8], delete: ['Delete', 'Delete', 46],
     arrowup: ['ArrowUp', 'ArrowUp', 38], arrowdown: ['ArrowDown', 'ArrowDown', 40],
     arrowleft: ['ArrowLeft', 'ArrowLeft', 37], arrowright: ['ArrowRight', 'ArrowRight', 39],
     pageup: ['PageUp', 'PageUp', 33], pagedown: ['PageDown', 'PageDown', 34],
-    home: ['Home', 'Home', 36], end: ['End', 'End', 35], space: [' ', 'Space', 32]
+    home: ['Home', 'Home', 36], end: ['End', 'End', 35],
+    space: [' ', 'Space', 32], ' ': [' ', 'Space', 32]
   })
-  const spec = named[${JSON.stringify(String(key).toLowerCase())}] || [${JSON.stringify(String(key))}, ${JSON.stringify(String(key))}, 0]
+  const rawKey = ${JSON.stringify(String(key))}
+  let spec = named[rawKey.toLowerCase()]
+  if (!spec) {
+    if (/^[a-zA-Z]$/.test(rawKey)) {
+      const upper = rawKey.toUpperCase()
+      spec = [rawKey, 'Key' + upper, upper.charCodeAt(0)]
+    } else if (/^[0-9]$/.test(rawKey)) {
+      spec = [rawKey, 'Digit' + rawKey, rawKey.charCodeAt(0)]
+    } else {
+      spec = [rawKey, rawKey, 0]
+    }
+  }
   const el = document.activeElement || document.body
-  const make = function (extra) { return Object.assign({ bubbles: true, cancelable: true, key: spec[0], code: spec[1] }, extra) }
+  const make = function (extra) { return Object.assign({ bubbles: true, cancelable: true, composed: true, key: spec[0], code: spec[1] }, extra) }
   el.dispatchEvent(new KeyboardEvent('keydown', make({ keyCode: spec[2], which: spec[2], charCode: 0 })))
   if (spec[0].length === 1 || spec[0] === 'Enter') {
     const charCode = spec[0].length === 1 ? spec[0].charCodeAt(0) : 13
@@ -488,25 +844,78 @@ window.__ModuleLoader__.load({
   return { dispatched: true, target: el.tagName }
 })()`
 
-    const scrollCode = (direction, amountPx, to) => `(async () => {
-  const se = document.scrollingElement || document.documentElement
-  ${to === 'top' ? 'se.scrollTop = 0' : to === 'bottom' ? 'se.scrollTop = se.scrollHeight' : `scrollBy(0, ${direction === 'up' ? -amountPx : amountPx})`}
+    const scrollCode = (direction, amountPx, to, selector) => `(async () => {
+  ${resolveSelectorHelper}
+  const explicitSel = ${JSON.stringify(selector ?? null)}
+  let target = null
+  let isRoot = false
+  if (explicitSel) {
+    const res = resolveNodes(explicitSel)
+    if (res.error) return { error: res.error }
+    target = res.nodes.find(isNodeShown) || res.nodes[0] || null
+    if (!target) return { error: 'scroll container not found: ' + explicitSel }
+  } else {
+    const se = document.scrollingElement || document.documentElement
+    const rootScrollable = se && se.scrollHeight > ((innerHeight || se.clientHeight || 0) + 2)
+    if (rootScrollable) {
+      target = se
+      isRoot = true
+    } else if (document.body) {
+      // Modern full-viewport SPAs lock html/body at 100vh and scroll an inner pane.
+      let best = null
+      let bestArea = 0
+      const all = document.body.querySelectorAll('*')
+      for (let i = 0; i < all.length; i++) {
+        const cand = all[i]
+        if (cand.scrollHeight <= cand.clientHeight + 4 || cand.clientHeight <= 40 || cand.clientWidth <= 40) continue
+        const st = getComputedStyle(cand)
+        if (st.display === 'none' || st.visibility === 'hidden') continue
+        const oy = st.overflowY
+        if (oy !== 'auto' && oy !== 'scroll' && oy !== 'overlay') continue
+        const area = cand.clientWidth * cand.clientHeight
+        if (area > bestArea) { best = cand; bestArea = area }
+      }
+      if (best) target = best
+      else { target = se; isRoot = true }
+    }
+  }
+  const delta = ${direction === 'up' ? -amountPx : amountPx}
+  const to = ${JSON.stringify(to ?? null)}
+  if (target) {
+    if (to === 'top') {
+      if (isRoot) scrollTo(0, 0)
+      target.scrollTop = 0
+    } else if (to === 'bottom') {
+      const maxTop = target.scrollHeight
+      if (isRoot) scrollTo(0, maxTop)
+      target.scrollTop = maxTop
+    } else if (isRoot) {
+      scrollBy(0, delta)
+    } else {
+      target.scrollTop = Math.max(0, target.scrollTop + delta)
+    }
+  }
   await new Promise(function (r) { setTimeout(r, 150) })
-  return { scrollY: Math.round(scrollY || 0), scrollHeight: Math.round((se && se.scrollHeight) || 0) }
+  const pos = isRoot ? (scrollY || (target && target.scrollTop) || 0) : ((target && target.scrollTop) || 0)
+  const total = (target && target.scrollHeight) || 0
+  return { scrollY: Math.round(pos), scrollHeight: Math.round(total) }
 })()`
 
     const waitCode = (selector, urlIncludes, textIncludes) => `(async () => {
+  ${resolveSelectorHelper}
   const d = document
   const rawTitle = d.title || ''
   const selector = ${JSON.stringify(selector)}
   const urlIncludes = ${JSON.stringify(urlIncludes)}
   const textIncludes = ${JSON.stringify(textIncludes)}
   const href = d.location ? String(d.location.href) : ''
-  const bodyText = d.body && typeof d.body.innerText === 'string' ? d.body.innerText : ''
+  const bodyText = textIncludes ? (d.body && typeof d.body.innerText === 'string' ? d.body.innerText : '') : ''
   let matched = 0
   let selectorError = null
   if (selector) {
-    try { matched = d.querySelectorAll(selector).length } catch (e) { selectorError = e && e.message ? e.message : String(e) }
+    const res = resolveNodes(selector)
+    if (res.error) selectorError = res.error
+    else matched = res.nodes.length
   }
   const urlOk = !urlIncludes || href.includes(urlIncludes)
   const textOk = !textIncludes || bodyText.includes(textIncludes)
@@ -517,18 +926,19 @@ window.__ModuleLoader__.load({
     url: href || null,
     title: rawTitle.startsWith('__dshbb__') ? '' : rawTitle,
     readyState: d.readyState,
-    ...(selectorError ? { error: 'invalid selector: ' + selectorError } : {})
+    ...(selectorError ? { error: selectorError } : {})
   }
 })()`
 
     // Compile-check first so a statement or a thrown error comes back as the
     // page's own message instead of Electron's generic "Script failed to
-    // execute" wrapper, which hides the real reason.
+    // execute" wrapper, which hides the real reason. Surround with newlines so
+    // a trailing // comment never swallows the closing parenthesis.
     const evaluateCode = (expression) => `(async () => {
-  try { const AsyncFn = (async function () {}).constructor; new AsyncFn('return (' + ${JSON.stringify(expression)} + ')') } catch (e) {
+  try { const AsyncFn = (async function () {}).constructor; new AsyncFn('return (\\n' + ${JSON.stringify(expression)} + '\\n)') } catch (e) {
     return { __dshbbError: 'expression must be a value, not a statement (' + (e && e.message ? e.message : e) + '). Wrap statements in an IIFE: (() => { ...; return value })()' }
   }
-  try { return await (${expression}) } catch (e) {
+  try { return await (\n${expression}\n) } catch (e) {
     return { __dshbbError: 'page threw: ' + (e && e.message ? e.message : String(e)) }
   }
 })()`
@@ -540,31 +950,60 @@ window.__ModuleLoader__.load({
         throw new Error('screenshot requires the desktop app: the Web build embeds pages in an iframe that cannot be captured')
       }
       if (typeof el.capturePage !== 'function') throw new Error('capturePage is not available on this webview')
+      if (document.visibilityState === 'hidden') {
+        throw new Error('screenshot needs the DeepSeek Harness window visible on screen (it is currently minimized or hidden by the OS); restore the window and retry')
+      }
       // Electron only composites the webview that is actually painted. A hidden
       // tab can still report a box, and a tab brought forward by focus can stay
       // uncapturable afterwards. Fail on either without touching the GUI.
       if (page.uncapturable.has(el)) {
-        throw new Error('screenshot cannot capture this tab: a previous capturePage never settled after the tab was focused. Open a fresh tab with browser_open instead of retrying this frame')
+        throw new Error('screenshot cannot capture this tab: a previous capturePage never settled on this webview. Open a fresh tab with browser_open instead of retrying this frame')
       }
       if (!isVisible(el)) {
-        throw new Error('screenshot needs the tab on screen. This tab is hidden (an ancestor is display:none or visibility:hidden). Switch to it in the right Sidebar and retry; background tabs are not focused automatically')
+        throw new Error('screenshot needs the tab on screen. This tab is hidden (an ancestor is display:none, visibility:hidden, or collapsed). Switch to it in the right Sidebar and retry; background tabs are not focused automatically')
       }
       return await captureVisible(el)
     }
 
     const captureVisible = async (el) => {
-      const capture = () => Promise.race([
-        el.capturePage().catch((error) => {
-          if (vizError(error)) {
-            throw new Error('capturePage failed because the tab is not on screen (Electron compositor). Switch to the tab in the right Sidebar — do not minimize the window — and retry')
-          }
-          throw error
-        }),
-        sleep(4000).then(() => {
-          page.uncapturable.add(el)
-          throw new Error('capturePage did not settle in 4s. This tab is not being composited; open a fresh tab with browser_open instead of retrying this frame')
-        }),
-      ])
+      const capture = () =>
+        new Promise((resolve, reject) => {
+          let settled = false
+          const timer = setTimeout(() => {
+            if (settled) return
+            settled = true
+            // Only mark the tab uncapturable if the DSH window itself is still visible;
+            // minimizing the app mid-capture is temporary and should not poison the tab.
+            if (document.visibilityState !== 'hidden') page.uncapturable.add(el)
+            reject(
+              new Error(
+                'capturePage did not settle in 4s. This tab is not being composited; open a fresh tab with browser_open instead of retrying this frame',
+              ),
+            )
+          }, 4000)
+          el.capturePage().then(
+            (image) => {
+              if (settled) return
+              settled = true
+              clearTimeout(timer)
+              resolve(image)
+            },
+            (error) => {
+              if (settled) return
+              settled = true
+              clearTimeout(timer)
+              if (vizError(error)) {
+                reject(
+                  new Error(
+                    'capturePage failed because the tab is not on screen (Electron compositor). Switch to the tab in the right Sidebar — do not minimize the window — and retry',
+                  ),
+                )
+                return
+              }
+              reject(error)
+            },
+          )
+        })
       let image = await capture()
       if (image && typeof image.isEmpty === 'function' && image.isEmpty()) {
         await sleep(800)
@@ -641,11 +1080,12 @@ window.__ModuleLoader__.load({
               ?? fresh.find((frame) => frame.url !== null && !frame.url.startsWith('about:'))
               ?? null
             if (matched !== null) break
-            if (fresh.length > 0 && Date.now() > deadline - 300) {
-              matched = fresh[fresh.length - 1]
-              break
-            }
           }
+          if (matched === null) {
+            const fresh = describeFrames().filter((frame) => !before.has(frame.id))
+            if (fresh.length > 0) matched = fresh[fresh.length - 1]
+          }
+          if (matched !== null) lastTargetFrameId = matched.id
           return {
             summary: matched
               ? `Opened ${target} in a new Sidebar Browser tab (frame id ${matched.id}).`
@@ -655,7 +1095,7 @@ window.__ModuleLoader__.load({
         }
         case 'read': {
           const el = findFrame(command.frameId)
-          const mode = args.mode === 'markdown' || args.mode === 'html' ? args.mode : 'text'
+          const mode = args.mode === 'markdown' || args.mode === 'html' || args.mode === 'elements' ? args.mode : 'text'
           const value = await evalInFrame(el, readCode(Math.max(200, Math.min(60000, Number(args.maxChars) || 12000)), mode))
           return jsonSafe(value)
         }
@@ -667,7 +1107,7 @@ window.__ModuleLoader__.load({
           // generic "Script failed to execute", hiding the real reason.
           try {
             const AsyncFunction = (async function () {}).constructor
-            new AsyncFunction('return (' + expression + ')')
+            new AsyncFunction('return (\n' + expression + '\n)')
           } catch (error) {
             throw new Error(
               'expression must be a value, not a statement (' +
@@ -698,7 +1138,9 @@ window.__ModuleLoader__.load({
         }
         case 'scroll': {
           const el = findFrame(command.frameId)
-          return jsonSafe(await evalInFrame(el, scrollCode(args.direction === 'up' ? 'up' : 'down', Number(args.amountPx) || 600, args.to ?? null)))
+          const res = jsonSafe(await evalInFrame(el, scrollCode(args.direction === 'up' ? 'up' : 'down', Number(args.amountPx) || 600, args.to ?? null, args.selector ?? null)))
+          if (res && typeof res.error === 'string') throw new Error(res.error)
+          return res
         }
         case 'screenshot': {
           const el = findFrame(command.frameId)
@@ -710,12 +1152,50 @@ window.__ModuleLoader__.load({
           const selector = typeof args.selector === 'string' && args.selector.length > 0 ? args.selector : null
           const urlIncludes = typeof args.urlIncludes === 'string' && args.urlIncludes.length > 0 ? args.urlIncludes : null
           const textIncludes = typeof args.textIncludes === 'string' && args.textIncludes.length > 0 ? args.textIncludes : null
-          const deadline = Date.now() + timeoutMs
+          const startedAt = Date.now()
+          const deadline = startedAt + timeoutMs
           let last = null
           while (Date.now() < deadline) {
-            last = jsonSafe(await evalInFrame(el, waitCode(selector, urlIncludes, textIncludes)))
+            if (!selector && !textIncludes && urlIncludes && kindOf(el) === 'webview') {
+              const liveUrl = safe(() => (typeof el.getURL === 'function' ? el.getURL() : undefined))
+              const liveTitle = getTitle(el)
+              if (typeof liveUrl === 'string' && liveUrl.includes(urlIncludes)) {
+                return {
+                  matched: true,
+                  matchCount: 0,
+                  url: liveUrl,
+                  title: typeof liveTitle === 'string' && !liveTitle.startsWith(TITLE_TAG) ? liveTitle : '',
+                  readyState: 'loading',
+                  waitedMs: Date.now() - startedAt,
+                }
+              }
+            }
+            const remainingMs = Math.max(800, deadline - Date.now() + 500)
+            let probeTimedOut = false
+            let probeTimer
+            try {
+              const raw = await Promise.race([
+                evalInFrame(el, waitCode(selector, urlIncludes, textIncludes)),
+                new Promise((_, reject) => {
+                  probeTimer = setTimeout(() => {
+                    probeTimedOut = true
+                    reject(new Error('wait probe timed out'))
+                  }, remainingMs)
+                }),
+              ])
+              clearTimeout(probeTimer)
+              last = jsonSafe(raw)
+            } catch (probeError) {
+              clearTimeout(probeTimer)
+              const msg = probeError instanceof Error ? probeError.message : String(probeError)
+              if (/cross-origin|unavailable in this build|not mounted/i.test(msg)) throw probeError
+              if (!probeTimedOut && !el.isConnected) {
+                throw new Error('target browser tab was closed while waiting')
+              }
+            }
             if (last && last.error) throw new Error(last.error)
-            if (last && last.matched === true) return { ...last, waitedMs: timeoutMs - (deadline - Date.now()) }
+            if (last && last.matched === true) return { ...last, waitedMs: Date.now() - startedAt }
+            if (Date.now() + 250 >= deadline) break
             await sleep(250)
           }
           return { ...(last ?? {}), matched: false, timedOut: true }
@@ -792,9 +1272,15 @@ window.__ModuleLoader__.load({
         // (epoch bumped) or the host routes are gone (deliberate disable).
         const LOOP_KEY = Symbol.for('dsh-browser-bridge.loop')
         const myEpoch = ++page.epoch
+        if (page.rearmTimer !== undefined) {
+          clearTimeout(page.rearmTimer)
+          page.rearmTimer = undefined
+        }
         const stopLoop = (state, message) => {
+          if (!state) return
           state.alive = false
           if (state.timer !== undefined) clearTimeout(state.timer)
+          if (state.beat !== undefined) clearInterval(state.beat)
           if (globalThis[LOOP_KEY] === state) delete globalThis[LOOP_KEY]
           if (message) warnOnce(message)
         }
@@ -802,11 +1288,13 @@ window.__ModuleLoader__.load({
           if (page.hostGone || page.epoch !== myEpoch) return
           const running = globalThis[LOOP_KEY]
           if (running && running.epoch === myEpoch && running.alive) return
+          const prevGen = running?.generation ?? 0
+          if (running) stopLoop(running)
           // generation changes on every (re)arm, so a loop iteration that was
           // already awaiting when dispose cleared its timer cannot schedule
           // another tick afterwards.
-          const generation = (running?.generation ?? 0) + 1
-          const state = { epoch: myEpoch, generation, timer: undefined, alive: true }
+          const generation = prevGen + 1
+          const state = { epoch: myEpoch, generation, timer: undefined, beat: undefined, alive: true }
           globalThis[LOOP_KEY] = state
           const loop = async () => {
             if (page.epoch !== myEpoch || globalThis[LOOP_KEY] !== state) return
@@ -814,7 +1302,7 @@ window.__ModuleLoader__.load({
             let stoppedByHost = false
             try {
               frames = describeFrames()
-              await post('/browser-bridge/state', { clientId, version: 8, platform, frames })
+              await post('/browser-bridge/state', { clientId, version: 9, platform, frames })
               const query = '/browser-bridge/poll?clientId=' + encodeURIComponent(clientId) + '&cursor=' + String(cursor)
               const response = await fetch(query, { credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(5000) })
               // 404 means the host plugin was disabled and its routes are
@@ -856,7 +1344,7 @@ window.__ModuleLoader__.load({
             }
             post('/browser-bridge/state', {
               clientId,
-              version: 8,
+              version: 9,
               platform,
               frames: safe(() => describeFrames()) ?? [],
             }).catch(() => {})
@@ -868,16 +1356,13 @@ window.__ModuleLoader__.load({
             startLoop()
             return () => {
               const running = globalThis[LOOP_KEY]
-              if (running) {
-                running.alive = false
-                if (running.timer !== undefined) clearTimeout(running.timer)
-                if (running.beat !== undefined) clearInterval(running.beat)
-              }
-              if (globalThis[LOOP_KEY] === running) delete globalThis[LOOP_KEY]
+              if (running) stopLoop(running)
               // Re-arm unless a newer instance already owns the page, or the
               // host routes already 404'd (deliberate disable). startLoop
               // no-ops in both cases.
-              setTimeout(() => {
+              if (page.rearmTimer !== undefined) clearTimeout(page.rearmTimer)
+              page.rearmTimer = setTimeout(() => {
+                page.rearmTimer = undefined
                 if (page.epoch === myEpoch) startLoop()
               }, 400)
             }

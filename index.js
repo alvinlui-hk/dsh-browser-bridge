@@ -41,7 +41,7 @@ export const inject = ['tools', 'webServer', 'connection']
 /** This plugin's own package name — stays correct across renames. */
 let SELF_NAME = '@alvinlui-hk/dsh-browser-bridge'
 try {
-  SELF_NAME = require('../package.json').name ?? SELF_NAME
+  SELF_NAME = require('./package.json').name ?? SELF_NAME
 } catch {
   /* keep the fallback */
 }
@@ -54,7 +54,7 @@ export function apply(ctx) {
   const queue = []
   /** Last raw client result bodies, kept server-side only (never served). */
   const lastResults = []
-  /** @type {Map<string, {resolve: (outcome: any) => void, timer: NodeJS.Timeout, action: string}>} token -> pending */
+  /** @type {Map<string, {resolve: (outcome: any) => void, timer: NodeJS.Timeout, action: string, clientId: string}>} token -> pending */
   const pending = new Map()
   let issued = 0
   let lastRebuildCall = 0
@@ -69,23 +69,38 @@ export function apply(ctx) {
     return hash.toString(36).slice(0, 6)
   }
 
+  /**
+   * A client is fresh when it contacted the host within CLIENT_STALE_MS, or while
+   * an in-flight command is actively running within its bounded grace window.
+   * Keeping real `lastSeen` separate from `busyUntil` prevents heartbeats from
+   * wiping out the grace window, avoids negative `lastSeenAgeMs`, and stops a
+   * closed window with a future deadline from outranking an active live window.
+   */
+  const isClientFresh = (client, now = Date.now()) =>
+    now - client.lastSeen < CLIENT_STALE_MS || ((client.inflight ?? 0) > 0 && now < (client.busyUntil ?? 0))
+
+  const releaseInflight = (clientId) => {
+    const client = clients.get(clientId)
+    if (client === undefined) return
+    client.inflight = Math.max(0, (client.inflight ?? 1) - 1)
+    if (client.inflight === 0) client.busyUntil = 0
+  }
+
   const aliveClients = () => {
     const now = Date.now()
     for (const [id, client] of clients) {
-      if (now - client.lastSeen > CLIENT_FORGET_MS) clients.delete(id)
+      if (now - client.lastSeen > CLIENT_FORGET_MS && (client.inflight ?? 0) === 0) clients.delete(id)
     }
-    return [...clients.values()].filter((client) => now - client.lastSeen < CLIENT_STALE_MS)
+    return [...clients.values()].filter((client) => isClientFresh(client, now))
   }
 
-  /** Most recently seen client that is still fresh (not merely not-yet-forgotten). */
+  /** Most recently seen client that is still fresh (preferring windows with open frames). */
   const latestState = () => {
-    const now = Date.now()
-    let best
-    for (const client of clients.values()) {
-      if (now - client.lastSeen >= CLIENT_STALE_MS) continue
-      if (best === undefined || client.lastSeen > best.lastSeen) best = client
-    }
-    return best
+    const alive = aliveClients()
+    if (alive.length === 0) return undefined
+    const withFrames = alive.filter((client) => Array.isArray(client.frames) && client.frames.length > 0)
+    const pool = withFrames.length > 0 ? withFrames : alive
+    return pool.reduce((best, client) => (client.lastSeen > best.lastSeen ? client : best))
   }
 
   /**
@@ -118,18 +133,21 @@ export function apply(ctx) {
         throw new Error(`No connected GUI page reports browser frame "${frameId}". Visible frames: ${known.length > 0 ? known.join(', ') : '(none)'}`)
       }
     } else {
-      target = alive.reduce((current, candidate) => (candidate.lastSeen > current.lastSeen ? candidate : current))
+      const withFrames = alive.filter((client) => Array.isArray(client.frames) && client.frames.length > 0)
+      const pool = withFrames.length > 0 ? withFrames : alive
+      target = pool.reduce((current, candidate) => (candidate.lastSeen > current.lastSeen ? candidate : current))
     }
     const token = randomBytes(12).toString('hex')
     const id = String(++issued)
     const timeoutMs = Math.max(2_000, Number(options.timeoutMs) || DEFAULT_COMMAND_TIMEOUT_MS)
-    // A long command is executed off the poll beat. Without this grace the
-    // 6s freshness window expires mid-command and every later tool reports
-    // "no GUI page" even though the client is still working.
-    target.lastSeen = Date.now() + Math.min(timeoutMs, 45_000)
+    // Track active in-flight commands separately from real lastSeen so heartbeats
+    // do not erase the grace window and status never reports negative ages.
+    target.inflight = (target.inflight ?? 0) + 1
+    target.busyUntil = Math.max(target.busyUntil ?? 0, Date.now() + Math.min(timeoutMs, 45_000))
     const outcome = new Promise((resolve) => {
       const timer = setTimeout(() => {
         pending.delete(token)
+        releaseInflight(target.clientId)
         const position = queue.findIndex((entry) => entry.token === token)
         if (position !== -1) queue.splice(position, 1)
         resolve({
@@ -137,7 +155,7 @@ export function apply(ctx) {
           error: `command "${action}" timed out after ${timeoutMs} ms (the GUI client stopped polling, the target frame vanished, or the page never answered)`,
         })
       }, timeoutMs)
-      pending.set(token, { resolve, timer, action })
+      pending.set(token, { resolve, timer, action, clientId: target.clientId })
     })
     queue.push({
       id,
@@ -282,6 +300,7 @@ export function apply(ctx) {
         }
         sendJson(res, 200, { ok: true, ...(await handler.run(req)) })
       } catch (error) {
+        if (req.destroyed || error?.message === 'request aborted') return
         ctx.logger.warn('browser-bridge: request handler failed')
         ctx.logger.warn(error)
         sendJson(res, error?.statusCode ?? 500, { ok: false, error: error instanceof Error ? error.message : String(error) })
@@ -303,9 +322,10 @@ export function apply(ctx) {
             // Only a registered, fresh client may claim commands: a stray
             // poller (stale page, local process, hostile loopback request)
             // gets an empty answer and can never drain the queue.
-            if (client === undefined || Date.now() - client.lastSeen >= CLIENT_STALE_MS) {
+            if (client === undefined || !isClientFresh(client)) {
               return { cursor: since, commands: [] }
             }
+            client.lastSeen = Date.now()
             const frames = Array.isArray(client.frames) ? client.frames : []
             const localIds = new Set(frames.map((frame) => frame?.localId).filter((id) => typeof id === 'string'))
             const deliverable = []
@@ -347,17 +367,25 @@ export function apply(ctx) {
           run: async (req) => {
             const body = await readJsonBody(req, RESULT_MAX_BODY_BYTES)
             const token = typeof body.token === 'string' ? body.token : ''
+            const rawVal = body.value
+            const head =
+              rawVal && typeof rawVal === 'object' && typeof rawVal.dataUrl === 'string'
+                ? `{"dataUrl":"<${rawVal.dataUrl.length} chars>"}`
+                : (JSON.stringify(rawVal ?? null) ?? 'null').slice(0, 400)
             lastResults.push({
               at: Date.now(),
               ok: body.ok === true,
               matched: pending.has(token),
-              head: JSON.stringify(body.value ?? null).slice(0, 400),
+              head,
             })
             if (lastResults.length > 8) lastResults.splice(0, lastResults.length - 8)
             const entry = pending.get(token)
             if (entry === undefined) return { ok: true, matched: false }
             pending.delete(token)
             clearTimeout(entry.timer)
+            releaseInflight(entry.clientId)
+            const owner = clients.get(entry.clientId)
+            if (owner !== undefined) owner.lastSeen = Date.now()
             entry.resolve({
               ok: body.ok === true,
               value: body.value,
@@ -386,6 +414,7 @@ export function apply(ctx) {
                     scriptable: frame.scriptable === true,
                   }))
               : []
+            const prev = clients.get(clientId)
             clients.set(clientId, {
               clientId,
               prefix,
@@ -393,6 +422,8 @@ export function apply(ctx) {
               platform: body.platform === 'desktop' ? 'desktop' : 'web',
               frames,
               lastSeen: Date.now(),
+              inflight: prev?.inflight ?? 0,
+              busyUntil: prev?.busyUntil ?? 0,
             })
             return { ok: true, commandsWaiting: queue.length }
           },
@@ -474,18 +505,20 @@ export function apply(ctx) {
     } catch (error) {
       bundle = { bundleFound: false, bundleError: String(error?.message ?? error) }
     }
+    const now = Date.now()
     return {
-      serverVersion: 8,
+      serverVersion: 9,
       connected: state !== undefined,
       clientVersion: state?.version ?? null,
       clientsAlive: aliveClients().map((client) => ({
         version: client.version ?? 1,
         clientId: client.clientId,
-        lastSeenAgeMs: Date.now() - client.lastSeen,
+        lastSeenAgeMs: Math.max(0, now - client.lastSeen),
+        inflight: client.inflight ?? 0,
         frameCount: Array.isArray(client.frames) ? client.frames.length : 0,
       })),
       platform: state?.platform ?? null,
-      lastSeenAgeMs: state === undefined ? null : Date.now() - state.lastSeen,
+      lastSeenAgeMs: state === undefined ? null : Math.max(0, now - state.lastSeen),
       frames: state?.frames ?? [],
       queuedCommands: queue.length,
       pendingCommands: pending.size,
@@ -636,12 +669,17 @@ export function apply(ctx) {
     name: 'browser_read',
     description:
       'Read the page open in the right Sidebar Browser tab. Returns the URL, title and page content — ' +
-      'plain visible text by default, markdown (headings, links, lists, tables, JSON-LD) with mode "markdown", ' +
-      'or the cleaned HTML with mode "html". This reads the user\'s live session, including their logins.',
+      'plain visible text by default, markdown (headings, links, lists, tables, form values, JSON-LD) with mode "markdown", ' +
+      'numbered interactive controls (@1, @2, … that browser_click/browser_type/browser_scroll/browser_wait accept as selector) with mode "elements", ' +
+      'or cleaned HTML with mode "html". This reads the user\'s live session, including their logins.',
     parameters: objectSchema({
       frameId: frameIdParam,
       maxChars: intParam('maximum characters of page content to return (200–60000)'),
-      mode: { type: 'string', enum: ['text', 'markdown', 'html'], description: 'content shape: visible text (default), markdown, or cleaned HTML' },
+      mode: {
+        type: 'string',
+        enum: ['text', 'markdown', 'html', 'elements'],
+        description: 'content shape: visible text (default), markdown, cleaned HTML, or numbered interactive elements (@1, @2, …)',
+      },
     }),
     output: {
       schema: objectSchema({
@@ -658,10 +696,11 @@ export function apply(ctx) {
         return text(`${header}${value?.text ?? ''}${footer}`)
       },
     },
+    isConcurrencySafe: () => true,
     timeoutMs: 30_000,
     async execute(args) {
       const maxChars = optionalInt(args.maxChars, READ_DEFAULT_MAX_CHARS, READ_MIN_MAX_CHARS, READ_HARD_MAX_CHARS)
-      const mode = args.mode === 'markdown' || args.mode === 'html' ? args.mode : 'text'
+      const mode = args.mode === 'markdown' || args.mode === 'html' || args.mode === 'elements' ? args.mode : 'text'
       const value = await call('read', { maxChars, mode }, { frameId: requireFrameArg(args.frameId) })
       const full = typeof value?.text === 'string' ? value.text : ''
       return {
@@ -712,9 +751,9 @@ export function apply(ctx) {
       'Click an element in the page open in the right Sidebar Browser tab. Give a CSS selector, visible text to search for, or viewport coordinates from a screenshot. ' +
       'When several elements match, pass index (0-based). The element is scrolled into view first. HTML and SVG elements are both supported.',
     parameters: objectSchema({
-      selector: stringParam('CSS selector, e.g. "#submit" or "button.primary"'),
-      text: stringParam('visible text of the element to click (used when selector is omitted or matches nothing)'),
-      index: intParam('0-based index when the selector matches more than one element'),
+      selector: stringParam('CSS selector (e.g. "#submit" or "button.primary") or @N ref from browser_read mode "elements"'),
+      text: stringParam('visible text/label of the element to click (filters selector matches when both are given)'),
+      index: intParam('0-based index when several elements match selector and/or text'),
       x: intParam('viewport x in CSS pixels, from a screenshot; clicks the element at that point'),
       y: intParam('viewport y in CSS pixels, from a screenshot; clicks the element at that point'),
       frameId: frameIdParam,
@@ -737,9 +776,23 @@ export function apply(ctx) {
     async execute(args) {
       const selector = typeof args.selector === 'string' && args.selector.trim().length > 0 ? args.selector.trim() : null
       const needle = typeof args.text === 'string' && args.text.trim().length > 0 ? args.text.trim() : null
-      const index = Number.isInteger(args.index) && args.index >= 0 ? args.index : undefined
-      const x = Number.isFinite(args.x) ? Math.round(args.x) : undefined
-      const y = Number.isFinite(args.y) ? Math.round(args.y) : undefined
+      let index
+      if (args.index !== undefined && args.index !== null) {
+        if (!Number.isInteger(args.index) || args.index < 0) {
+          throw new Error('index must be a non-negative integer')
+        }
+        index = args.index
+      }
+      const hasX = args.x !== undefined && args.x !== null
+      const hasY = args.y !== undefined && args.y !== null
+      if (hasX !== hasY) {
+        throw new Error('pass both x and y together')
+      }
+      const x = hasX && Number.isFinite(args.x) ? Math.round(args.x) : undefined
+      const y = hasY && Number.isFinite(args.y) ? Math.round(args.y) : undefined
+      if ((hasX && x === undefined) || (hasY && y === undefined)) {
+        throw new Error('x and y must be finite numbers')
+      }
       if (selector === null && needle === null && (x === undefined || y === undefined)) {
         throw new Error('give a selector, text, or both x and y')
       }
@@ -758,11 +811,11 @@ export function apply(ctx) {
   ctx.tools.register({
     name: 'browser_type',
     description:
-      'Type text into an input/textarea/contenteditable element in the right Sidebar Browser tab page. ' +
+      'Type text into an input/textarea/contenteditable element, or select an option in a <select> dropdown, in the right Sidebar Browser tab page. ' +
       'Fires native input/change events so reactive frameworks notice. Optionally presses Enter afterwards.',
     parameters: objectSchema({
-      selector: stringParam('CSS selector of the input element'),
-      text: stringParam('text to type'),
+      selector: stringParam('CSS selector or @N ref of the input/textarea/contenteditable/select element'),
+      text: stringParam('text to type, or option value/label to choose for <select>'),
       clear: boolParam('replace the existing value instead of appending', true),
       pressEnter: boolParam('press Enter after typing (searches/submits)', false),
       frameId: frameIdParam,
@@ -834,6 +887,7 @@ export function apply(ctx) {
       direction: { type: 'string', enum: ['up', 'down'], description: 'scroll direction' },
       amountPx: intParam('scroll distance in pixels (default 600)'),
       to: { type: 'string', enum: ['top', 'bottom'], description: 'jump straight to top or bottom instead of scrolling by pixels' },
+      selector: stringParam('optional CSS selector or @N ref of an inner scrollable container; omit to scroll the page or auto-detect the main scroll pane'),
       frameId: frameIdParam,
     }),
     output: {
@@ -851,9 +905,10 @@ export function apply(ctx) {
         throw new Error('pass either direction (up/down) or to (top/bottom), not both')
       }
       if (direction === null && to === null) throw new Error('give direction up/down, or to top/bottom')
+      const selector = typeof args.selector === 'string' && args.selector.trim().length > 0 ? args.selector.trim() : undefined
       const value = await call(
         'scroll',
-        { direction: direction ?? undefined, amountPx: optionalInt(args.amountPx, 600, 0, 100_000), to: to ?? undefined },
+        { direction: direction ?? undefined, amountPx: optionalInt(args.amountPx, 600, 0, 100_000), to: to ?? undefined, selector },
         { frameId: requireFrameArg(args.frameId) },
       )
       return {
@@ -886,6 +941,7 @@ export function apply(ctx) {
       }
       const base64 = value.dataUrl.slice('data:image/png;base64,'.length)
       const buffer = Buffer.from(base64, 'base64')
+      if (buffer.length === 0) throw new Error('client returned empty PNG data')
       const { mkdtemp, writeFile, readdir, rm } = await import('node:fs/promises')
       const { join } = await import('node:path')
       const { tmpdir } = await import('node:os')
@@ -898,10 +954,12 @@ export function apply(ctx) {
               .filter((entry) => entry.isDirectory() && entry.name.startsWith('dsh-browser-bridge-'))
               .map((entry) => {
                 const dir = join(tmp, entry.name)
-                return statMtime(dir).then((mtime) => {
-                  if (Date.now() - mtime > 24 * 60 * 60 * 1000) return rm(dir, { recursive: true, force: true })
-                  return undefined
-                })
+                return statMtime(dir)
+                  .then((mtime) => {
+                    if (Date.now() - mtime > 24 * 60 * 60 * 1000) return rm(dir, { recursive: true, force: true })
+                    return undefined
+                  })
+                  .catch(() => undefined)
               }),
           ),
         )
@@ -922,7 +980,7 @@ export function apply(ctx) {
       'the URL contains a string, or the visible text contains a string. Polls until it matches or the timeout elapses. ' +
       'Use it after browser_open, browser_click or browser_type instead of guessing how long a navigation takes.',
     parameters: objectSchema({
-      selector: stringParam('CSS selector that must exist'),
+      selector: stringParam('CSS selector or @N ref that must exist'),
       urlIncludes: stringParam('substring the page URL must contain'),
       textIncludes: stringParam('substring the visible page text must contain'),
       timeoutMs: intParam('how long to wait in milliseconds (500–30000, default 10000)'),

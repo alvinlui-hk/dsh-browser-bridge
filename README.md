@@ -10,13 +10,13 @@ After enabling this plugin, the agent gets `browser_*` tools that operate on the
 | --- | --- |
 | `browser_status` | List the browser tabs currently open in the sidebar (frame id, URL, title, readability) |
 | `browser_open` | Open a URL in a new Sidebar Browser tab and return the new tab's frame id |
-| `browser_read` | Read the page as visible text, markdown (links, headings, tables, JSON-LD), or cleaned HTML |
+| `browser_read` | Read the page as visible text, markdown (links, headings, tables, form values, JSON-LD), numbered interactive controls (`elements`: `[@1]`, `[@2]`, …), or cleaned HTML |
 | `browser_evaluate` | Run a JS expression in the page and get the JSON result; a statement or a page exception comes back as the real error, not a generic script failure |
-| `browser_click` | Click by CSS selector, visible text, match index, or viewport coordinates from a screenshot (HTML and SVG) |
-| `browser_type` | Type into an input (native input/change events), optionally press Enter; a non-input target is an error, not a silent miss |
+| `browser_click` | Click by CSS selector, `@N` element ref, visible text/label (filters selector when combined), match index, or viewport coordinates from a screenshot |
+| `browser_type` | Type into an input/textarea/contenteditable or choose a `<select>` option (native input/change events), optionally press Enter |
 | `browser_press` | Send a key to the focused element (Enter, Escape, ArrowDown, …) |
-| `browser_scroll` | Scroll up/down or jump to top/bottom |
-| `browser_wait` | Wait until a selector exists, the URL contains a string, or the page text contains a string |
+| `browser_scroll` | Scroll up/down or jump to top/bottom (page root, explicit container selector/`@N`, or auto-detected SPA scroll pane) |
+| `browser_wait` | Wait until a selector/`@N` ref exists, the URL contains a string, or the page text contains a string (survives in-flight navigations) |
 | `browser_screenshot` | Save a PNG of the on-screen tab only (Desktop app). A hidden tab fails immediately. A tab whose capture hangs is remembered and later calls fail immediately; open a fresh tab with `browser_open` |
 
 ### How it works
@@ -83,13 +83,13 @@ The index installs the npm package `@alvinlui-hk/dsh-browser-bridge` — no git 
 | --- | --- |
 | `browser_status` | 列出 Sidebar 瀏覽器而家開住嘅分頁（frame id、URL、標題、可唔可以讀） |
 | `browser_open` | 喺 Sidebar 開一個新瀏覽器分頁，並回傳新分頁嘅 frame id |
-| `browser_read` | 讀取頁面：可見文字、markdown（連結、標題、表格、JSON-LD）或清理後嘅 HTML |
+| `browser_read` | 讀取頁面：可見文字、markdown（連結、標題、表格、表單值、JSON-LD）、編號互動元素清單（`elements`：`[@1]`、`[@2]`…）或清理後嘅 HTML |
 | `browser_evaluate` | 喺頁面入面執行 JS 表達式，攞返 JSON 結果；statement 或頁面例外會回傳真正嘅錯誤，唔再係含糊嘅 script failure |
-| `browser_click` | 用 CSS selector、可見文字、第幾個匹配，或者截圖上嘅座標撳元素（HTML 同 SVG 都得） |
-| `browser_type` | 喺輸入框打字（會觸發原生 input/change 事件），可以順便撳 Enter；目標唔係輸入框會回傳錯誤，唔會靜靜失敗 |
+| `browser_click` | 用 CSS selector、`@N` 元素編號、可見文字／ARIA 標籤（同 selector 並用時會過濾）、第幾個匹配，或者截圖座標撳元素 |
+| `browser_type` | 喺輸入框打字或揀 `<select>` 下拉選項（觸發原生 input/change 事件），可以順便撳 Enter；目標唔啱會回傳錯誤 |
 | `browser_press` | 向焦點元素發送按鍵（Enter、Escape、方向鍵等） |
-| `browser_scroll` | 上/下捲動，或者直接去頂/去底 |
-| `browser_wait` | 等到 selector 出現、URL 包含指定字串，或者頁面文字包含指定字串 |
+| `browser_scroll` | 上/下捲動或直接去頂/去底（支援指定內層容器 selector/`@N`，亦會自動偵測 SPA 內層捲動區塊） |
+| `browser_wait` | 等到 selector/`@N` 出現、URL 包含指定字串，或者頁面文字包含指定字串（跨頁導航期間唔會中途斷開） |
 | `browser_screenshot` | 截圖儲存 PNG（桌面版），只支援畫面上顯示緊嘅分頁。隱藏分頁即刻報錯；截圖掛住嘅分頁會被記住，之後即刻報錯，要用 `browser_open` 開新分頁 |
 
 ### 原理
@@ -120,6 +120,8 @@ plugin_manager install_bundle https://github.com/alvinlui-hk/dsh-browser-bridge/
 ```
 
 或者用 Code → Download ZIP 下載解壓，再用絕對路徑安裝解壓後嘅資料夾。
+
+**v2.3.0**：全面審查修復與強化——修正 2.2.3 成功截圖 4 秒後 watchdog 未取消而誤將正常分頁標記為 `uncapturable` 嘅嚴重 bug；直接數值通道生效時唔再改寫 `document.title`（消除分頁標題閃爍同導航後標題被舊值覆蓋，並安全序列化 DOM 節點／BigInt／循環引用）；`browser_wait` 喺跨頁導航期間會持續輪詢而唔會因暫態 frame 卸載即刻報錯；修正 `index.js` `SELF_NAME` 路徑同 `lastSeen` 未來時間戳被心跳覆蓋／負數 `lastSeenAgeMs` 問題；`browser_read` 新增 `elements` 模式列出編號互動元素（`@1`、`@2`…），`browser_click`（支援 `selector`+`text` 組合、巢狀按鈕文字、`input[type=submit]`、`aria-label`、`index`）、`browser_type`（支援 `<select>` 下拉選單，並喺撳 Enter 清空輸入框前完成驗證）、`browser_scroll`（自動偵測 `100vh` SPA 內層捲動容器）同 `browser_wait` 全部支援 `@N` 引用；補齊 DSH `locale/en.json` 同 `locale/zh.json` 插件元數據。
 
 **v2.2.3**：隱藏分頁截圖即刻報錯。可見性判斷而家會檢查祖先鏈嘅 `display:none` / `visibility:hidden`，唔再只睇 webview 自己嘅 box。`capturePage` watchdog 由 12 秒縮到 4 秒；掛住嘅 frame 會被記住，之後唔再重試，要用 `browser_open` 開新分頁。截圖只支援畫面上顯示緊嘅分頁。
 
