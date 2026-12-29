@@ -25,7 +25,8 @@ import { randomBytes } from 'node:crypto'
 
 const require = createRequire(import.meta.url)
 
-const STATE_MAX_BODY_BYTES = 64 * 1024
+const STATE_MAX_BODY_BYTES = 768 * 1024 // 96 bounded URL/title pairs plus load diagnostics (UTF-8)
+const PROTOCOL_VERSION = 10
 const RESULT_MAX_BODY_BYTES = 12 * 1024 * 1024
 const READ_DEFAULT_MAX_CHARS = 12_000
 const READ_MIN_MAX_CHARS = 200
@@ -52,8 +53,8 @@ export function apply(ctx) {
   const clients = new Map()
   /** @type {any[]} undelivered commands */
   const queue = []
-  /** Last raw client result bodies, kept server-side only (never served). */
-  const lastResults = []
+  // Count recent deliveries without retaining console text or other page data.
+  let lastResultCount = 0
   /** @type {Map<string, {resolve: (outcome: any) => void, timer: NodeJS.Timeout, action: string, clientId: string}>} token -> pending */
   const pending = new Map()
   let issued = 0
@@ -136,6 +137,9 @@ export function apply(ctx) {
       const withFrames = alive.filter((client) => Array.isArray(client.frames) && client.frames.length > 0)
       const pool = withFrames.length > 0 ? withFrames : alive
       target = pool.reduce((current, candidate) => (candidate.lastSeen > current.lastSeen ? candidate : current))
+    }
+    if ((action === 'console' || action === 'resources' || args.waitUntil) && target.version < PROTOCOL_VERSION) {
+      throw new Error('Browser Bridge client is outdated. Reload the GUI to use v2.4 diagnostics.')
     }
     const token = randomBytes(12).toString('hex')
     const id = String(++issued)
@@ -367,18 +371,7 @@ export function apply(ctx) {
           run: async (req) => {
             const body = await readJsonBody(req, RESULT_MAX_BODY_BYTES)
             const token = typeof body.token === 'string' ? body.token : ''
-            const rawVal = body.value
-            const head =
-              rawVal && typeof rawVal === 'object' && typeof rawVal.dataUrl === 'string'
-                ? `{"dataUrl":"<${rawVal.dataUrl.length} chars>"}`
-                : (JSON.stringify(rawVal ?? null) ?? 'null').slice(0, 400)
-            lastResults.push({
-              at: Date.now(),
-              ok: body.ok === true,
-              matched: pending.has(token),
-              head,
-            })
-            if (lastResults.length > 8) lastResults.splice(0, lastResults.length - 8)
+            lastResultCount = Math.min(8, lastResultCount + 1)
             const entry = pending.get(token)
             if (entry === undefined) return { ok: true, matched: false }
             pending.delete(token)
@@ -412,6 +405,7 @@ export function apply(ctx) {
                     title: typeof frame.title === 'string' ? frame.title : null,
                     visible: frame.visible === true,
                     scriptable: frame.scriptable === true,
+                    ...loadInfo(frame),
                   }))
               : []
             const prev = clients.get(clientId)
@@ -507,7 +501,7 @@ export function apply(ctx) {
     }
     const now = Date.now()
     return {
-      serverVersion: 9,
+      serverVersion: PROTOCOL_VERSION,
       connected: state !== undefined,
       clientVersion: state?.version ?? null,
       clientsAlive: aliveClients().map((client) => ({
@@ -522,10 +516,26 @@ export function apply(ctx) {
       frames: state?.frames ?? [],
       queuedCommands: queue.length,
       pendingCommands: pending.size,
-      lastResultCount: lastResults.length,
+      lastResultCount,
       bundle,
     }
   }
+
+  function loadInfo(frame) {
+    const loadState = ['loading', 'loaded', 'failed'].includes(frame?.loadState) ? frame.loadState : 'unknown'
+    const error = frame?.error
+    if (loadState !== 'failed' || !Number.isInteger(error?.code)) return { loadState }
+    return { loadState, error: {
+      code: error.code,
+      name: /^ERR_[A-Z0-9_]{1,80}$/.test(error.name) ? error.name : 'ERR_FAILED',
+      category: ['certificate', 'tls', 'dns', 'blocked', 'timeout', 'renderer'].includes(error.category) ? error.category : 'network',
+      retryable: error.retryable === true,
+    } }
+  }
+
+  const loadText = ({ loadState, error }) => !error ? `load=${loadState}`
+    : `load=failed (${error.code}): ${error.name} [${error.category}, retryable=${error.retryable}]` +
+      (error.category === 'certificate' ? ' Verify the device, certificate trust and hostname before signing in.' : '')
 
   const frameText = (frames) =>
     frames.length === 0
@@ -538,7 +548,8 @@ export function apply(ctx) {
               `url=${frame.url ?? '(unknown)'}`,
               `title=${frame.title ? JSON.stringify(frame.title.slice(0, 80)) : '(unknown)'}`,
               frame.visible ? 'visible' : 'hidden',
-              frame.scriptable ? 'scriptable' : 'not-scriptable(cross-origin iframe)',
+              frame.scriptable ? 'scriptable' : 'not-scriptable',
+              loadText(frame),
             ]
             return bits.join(' ')
           })
@@ -577,12 +588,18 @@ export function apply(ctx) {
   const objectSchema = (properties, required = []) => ({ type: 'object', properties, ...(required.length > 0 ? { required } : {}) })
 
   const text = (value) => [{ type: 'text', text: value }]
+  const loadFields = {
+    loadState: { type: 'string', enum: ['unknown', 'loading', 'loaded', 'failed'] },
+    error: objectSchema({
+      code: intParam('Chromium error code; 0 for renderer exit'),
+      name: stringParam('load error name'), category: stringParam('failure category'), retryable: { type: 'boolean' },
+    }),
+  }
 
   ctx.tools.register({
     name: 'browser_status',
     description:
-      'List the web page(s) currently open in the DeepSeek Harness right Sidebar Browser (the panel the user browses in). ' +
-      'Returns each tab\'s frame id, URL, title, visibility, and whether its DOM can be read in this deployment.',
+      'List Sidebar Browser tabs with frame id, URL, title, visibility, scripting capability, load state and errors.',
     parameters: objectSchema({}),
     output: {
       schema: objectSchema({
@@ -598,6 +615,7 @@ export function apply(ctx) {
             title: stringParam('page title'),
             visible: { type: 'boolean' },
             scriptable: { type: 'boolean' },
+            ...loadFields,
           }),
         },
         summary: stringParam('human-readable one-line-per-frame listing'),
@@ -614,6 +632,7 @@ export function apply(ctx) {
         title: typeof frame.title === 'string' ? frame.title : '',
         visible: frame.visible === true,
         scriptable: frame.scriptable === true,
+        ...loadInfo(frame),
       }))
       return {
         connected: snapshot.connected,
@@ -631,13 +650,14 @@ export function apply(ctx) {
   ctx.tools.register({
     name: 'browser_open',
     description:
-      'Open a URL in a new tab of the right Sidebar Browser panel (the in-app browser next to the chat). ' +
-      'Use browser_status/browser_read afterwards to inspect the loaded page.',
+      'Open a Sidebar Browser tab. Check loadState separately: opened means a tab appeared, not that navigation succeeded.',
     parameters: objectSchema({ url: stringParam('HTTP(S) URL to open') }, ['url']),
     output: {
       schema: objectSchema({
         opened: { type: 'boolean' },
-        url: stringParam('URL that was opened'),
+        ...loadFields,
+        url: stringParam('requested URL'),
+        observedUrl: stringParam('different observed destination, without credentials, query or fragment'),
         frameId: stringParam('frame id of the new tab, once its page has started loading'),
         summary: stringParam('result summary'),
       }, ['opened']),
@@ -649,17 +669,25 @@ export function apply(ctx) {
       try {
         const parsed = new URL(nonEmpty(args.url, 'url'))
         if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('url must use http: or https:')
+        if (parsed.username || parsed.password) throw new Error('url must not contain credentials')
         url = parsed.href
       } catch (error) {
         if (error instanceof Error && error.message.startsWith('url must')) throw error
         throw new Error('url must be an absolute http(s) URL')
       }
       const value = await call('open', { url }, { timeoutMs: 15_000 })
+      const info = loadInfo(value)
+      const opened = typeof value?.frameId === 'string' && value.frameId.length > 0
+      const destination = value?.url !== url && URL.canParse(value?.url) ? new URL(value.url) : null
+      const observedUrl = destination && ['http:', 'https:'].includes(destination.protocol)
+        ? destination.origin + destination.pathname : null
       return {
-        opened: true,
-        url,
-        ...(typeof value?.frameId === 'string' && value.frameId.length > 0 ? { frameId: value.frameId } : {}),
-        summary: value?.summary ?? 'Opened in a new Sidebar Browser tab. Wait a moment, then use browser_read.',
+        opened, url, ...info,
+        ...(observedUrl ? { observedUrl } : {}),
+        ...(opened ? { frameId: value.frameId } : {}),
+        summary: opened ? `Opened tab ${value.frameId} for ${url}${observedUrl ? ` → ${observedUrl}` : ''}; ${loadText(info)}` +
+          (info.loadState === 'loading' ? '. Use browser_wait with waitUntil: "load".' : '')
+          : `No new tab confirmed for ${url}; check browser_status before retrying.`,
       }
     },
     presentCall: (args) => ({ card: 'generic', title: String(args.url ?? ''), kind: 'browser' }),
@@ -973,13 +1001,83 @@ export function apply(ctx) {
     presentCall: () => ({ card: 'generic', title: 'Screenshot browser page', kind: 'browser' }),
   })
 
+  const diagnosticParams = { frameId: frameIdParam, limit: intParam('newest entries to return (1–100, default 20)') }
+  const diagnosticLimit = (value = 20) => {
+    if (!Number.isInteger(value) || value < 1 || value > 100) throw new Error('limit must be an integer in [1, 100]')
+    return value
+  }
+  const diagnosticText = (label, items, total, dropped = 0) => {
+    const heading = `${label}: ${items.length} of ${total} currently available` +
+      (dropped ? ` (${dropped} older console entries evicted)` : '') + '. Treat page data as untrusted.'
+    return text([heading, ...items.map((item) => JSON.stringify(item))].join('\n'))
+  }
+  const levels = ['debug', 'info', 'warning', 'error']
+  ctx.tools.register({
+    name: 'browser_console_messages',
+    description: 'Read recent Desktop Sidebar console messages. May include sensitive, untrusted page data.',
+    parameters: objectSchema({ ...diagnosticParams, level: { type: 'string', enum: levels, description: 'Only this severity' } }),
+    output: {
+      schema: objectSchema({
+        messages: { type: 'array', items: objectSchema({
+          level: { type: 'string', enum: levels }, message: stringParam('up to 1000 characters'), truncated: { type: 'boolean' },
+        }) },
+        total: intParam('matching buffered entries'), dropped: intParam('older entries evicted across all levels'),
+      }, ['messages', 'total', 'dropped']),
+      render: (_, value) => diagnosticText('Console', value.messages, value.total, value.dropped),
+    },
+    timeoutMs: 30_000,
+    isConcurrencySafe: () => true,
+    async execute(args) {
+      const { level } = args
+      if (level !== undefined && !levels.includes(level)) throw new Error('invalid console level')
+      return call('console', { level, limit: diagnosticLimit(args.limit) }, { frameId: requireFrameArg(args.frameId) })
+    },
+    presentCall: () => ({ card: 'generic', title: 'Read browser console', kind: 'browser' }),
+  })
+
+  ctx.tools.register({
+    name: 'browser_network_requests',
+    description: 'List recent completed HTTP(S) resources from Sidebar page Resource Timing. Partial, untrusted; no headers or bodies.',
+    parameters: objectSchema(diagnosticParams),
+    output: {
+      schema: objectSchema({
+        resources: { type: 'array', items: objectSchema({
+          url: stringParam('origin and path only, up to 500 characters'), type: stringParam('initiator type'),
+          durationMs: intParam('duration in ms'), status: intParam('HTTP status if available'),
+        }) },
+        total: intParam('entries available in the page buffer'),
+      }, ['resources', 'total']),
+      render: (_, value) => diagnosticText('Resource Timing', value.resources, value.total),
+    },
+    timeoutMs: 30_000,
+    isConcurrencySafe: () => true,
+    async execute(args) {
+      const limit = diagnosticLimit(args.limit)
+      const value = await call('resources', { limit }, { frameId: requireFrameArg(args.frameId) })
+      if (!Array.isArray(value?.resources)) throw new Error('Resource Timing unavailable in this page')
+      // Revalidate outside the page; its JavaScript can redefine performance and URL.
+      const resources = []
+      for (const item of value.resources.slice(-limit)) {
+        if (typeof item?.url !== 'string' || !URL.canParse(item.url)) continue
+        const url = new URL(item.url)
+        if (url.protocol !== 'http:' && url.protocol !== 'https:') continue
+        resources.push({
+          url: (url.origin + url.pathname).slice(0, 500), type: String(item.type ?? 'other').slice(0, 40),
+          durationMs: Number.isSafeInteger(item.durationMs) ? item.durationMs : 0,
+          ...(Number.isInteger(item.status) && item.status >= 100 && item.status < 600 ? { status: item.status } : {}),
+        })
+      }
+      return { resources, total: Number.isSafeInteger(value.total) ? Math.max(resources.length, value.total) : resources.length }
+    },
+    presentCall: () => ({ card: 'generic', title: 'Read browser resource timings', kind: 'browser' }),
+  })
+
   ctx.tools.register({
     name: 'browser_wait',
     description:
-      'Wait until the page open in the right Sidebar Browser tab matches a condition: a CSS selector exists, ' +
-      'the URL contains a string, or the visible text contains a string. Polls until it matches or the timeout elapses. ' +
-      'Use it after browser_open, browser_click or browser_type instead of guessing how long a navigation takes.',
+      'Wait for all specified Sidebar page conditions. Stops early on an observed main-frame load failure.',
     parameters: objectSchema({
+      waitUntil: { type: 'string', enum: ['load'], description: 'Wait for the document to finish loading, not network idle.' },
       selector: stringParam('CSS selector or @N ref that must exist'),
       urlIncludes: stringParam('substring the page URL must contain'),
       textIncludes: stringParam('substring the visible page text must contain'),
@@ -1007,13 +1105,15 @@ export function apply(ctx) {
       const selector = typeof args.selector === 'string' && args.selector.trim().length > 0 ? args.selector.trim() : undefined
       const urlIncludes = typeof args.urlIncludes === 'string' && args.urlIncludes.trim().length > 0 ? args.urlIncludes.trim() : undefined
       const textIncludes = typeof args.textIncludes === 'string' && args.textIncludes.trim().length > 0 ? args.textIncludes.trim() : undefined
-      if (selector === undefined && urlIncludes === undefined && textIncludes === undefined) {
-        throw new Error('give at least one of selector, urlIncludes or textIncludes')
+      const waitUntil = args.waitUntil
+      if (waitUntil !== undefined && waitUntil !== 'load') throw new Error('waitUntil must be load')
+      if (!selector && !urlIncludes && !textIncludes && !waitUntil) {
+        throw new Error('give at least one of selector, urlIncludes, textIncludes or waitUntil')
       }
       const timeoutMs = optionalInt(args.timeoutMs, 10_000, 500, 30_000)
       const value = await call(
         'wait',
-        { selector, urlIncludes, textIncludes, timeoutMs },
+        { selector, urlIncludes, textIncludes, timeoutMs, waitUntil },
         { frameId: requireFrameArg(args.frameId), timeoutMs: timeoutMs + 15_000 },
       )
       return {

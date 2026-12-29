@@ -111,10 +111,130 @@ window.__ModuleLoader__.load({
 
     const frameElements = () => Array.from(document.querySelectorAll('[data-sidebar-browser-frame]'))
 
-    const describeFrames = () =>
-      frameElements().map((el) => {
+    // Listen before the first poll: a local TLS failure can precede the first
+    // getURL(), which can still point at DSH's about:blank#<lease> bootstrap.
+    const observations = new Map()
+    const isPage = (url) => /^https?:\/\//i.test(url ?? '')
+    const loadError = (code, description) => {
+      const name = /^(?:net::)?(ERR_[A-Z0-9_]{1,80})$/.exec(description)?.[1]
+        ?? (code === -202 ? 'ERR_CERT_AUTHORITY_INVALID' : 'ERR_FAILED')
+      const category = (code <= -200 && code > -300) || name.startsWith('ERR_CERT_') ? 'certificate'
+        : /ERR_(SSL|TLS)_/.test(name) ? 'tls'
+        : /ERR_(NAME_|DNS_)/.test(name) ? 'dns'
+        : /TIMED_OUT|TIMEOUT/.test(name) ? 'timeout'
+        : /ERR_(BLOCKED_|ACCESS_DENIED)/.test(name) ? 'blocked' : 'network'
+      return { code, name, category, retryable: !['certificate', 'tls', 'blocked'].includes(category) }
+    }
+    const failureText = (error) => `Page load failed (${error.code}): ${error.name} [${error.category}]` +
+      (error.category === 'certificate' ? ' — verify the device, certificate trust and hostname before signing in.' : '')
+    const checkLoad = (el) => {
+      const error = observations.get(el)?.error
+      if (error) throw new Error(failureText(error))
+    }
+    const awaitingCommit = (state) => state?.loadState === 'loading' && !state.committed
+    const observeFrame = (el) => {
+      if (observations.has(el) || el.getAttribute('data-sidebar-browser-frame') !== 'webview') return
+      const controller = new AbortController()
+      const state = {
+        controller, loadState: 'unknown', error: null, url: null, revision: 0,
+        committed: false, messages: [], dropped: 0, pending: new Set(),
+      }
+      observations.set(el, state)
+      const on = (type, fn) => el.addEventListener(type, fn, { signal: controller.signal })
+      const fail = (error) => {
+        state.loadState = 'failed'
+        state.error = error
+        // An IPC call against the discarded document may never settle. Don't
+        // let its queue block the next navigation, or replay stale actions.
+        frameQueues.delete(el)
+        for (const reject of state.pending) reject(new Error(failureText(error)))
+      }
+      on('did-start-navigation', (e) => {
+        if (!e.isMainFrame || e.isInPlace || !isPage(e.url)) return
+        state.revision++
+        state.url = e.url
+        state.committed = false
+        state.loadState = 'loading'
+        state.error = null
+        state.messages.length = 0
+        state.dropped = 0
+      })
+      on('did-redirect-navigation', (e) => {
+        if (e.isMainFrame && isPage(e.url)) state.url = e.url
+      })
+      on('did-navigate', (e) => {
+        if (state.error || !isPage(e.url)) return
+        // Discard messages from the previous document's unload handlers.
+        state.messages.length = 0
+        state.dropped = 0
+        state.committed = true
+        state.url = e.url
+        state.loadState = 'loading'
+      })
+      on('did-fail-load', (e) => {
+        if (!e.isMainFrame || !Number.isInteger(e.errorCode)) return
+        if (e.errorCode === -3) {
+          if (!state.error && !state.committed && e.validatedURL === state.url) state.loadState = 'unknown'
+          return
+        }
+        if (isPage(e.validatedURL)) state.url = e.validatedURL
+        fail(loadError(e.errorCode, e.errorDescription))
+      })
+      on('did-stop-loading', () => {
+        // Electron also stops after failed requests and after the bootstrap.
+        if (!state.error && state.committed) state.loadState = 'loaded'
+      })
+      on('render-process-gone', () => fail({ code: 0, name: 'ERR_RENDER_PROCESS_GONE', category: 'renderer', retryable: true }))
+      on('console-message', (event) => {
+        const { level, message } = event.details ?? event
+        if (typeof message !== 'string') return
+        const levels = ['debug', 'info', 'warning', 'error']
+        const label = levels.includes(level) ? level : level === 'warn' ? 'warning' : Number.isInteger(level) ? levels[level] ?? 'info' : 'info'
+        if (state.messages.length >= 100) { state.messages.shift(); state.dropped++ }
+        state.messages.push({ level: label, message: message.slice(0, 1000), truncated: message.length > 1000 })
+      })
+    }
+    const forgetFrame = (el, state) => {
+      state.controller.abort()
+      for (const reject of state.pending) reject(new Error('Browser tab closed or bridge stopped'))
+      observations.delete(el)
+    }
+    const watchFrames = () => {
+      const selector = 'webview[data-sidebar-browser-frame]'
+      const observer = new MutationObserver((changes) => {
+        for (const change of changes) {
+          for (const node of change.addedNodes) {
+            if (node.nodeType !== 1 || !node.isConnected) continue
+            if (node.matches(selector)) observeFrame(node)
+            for (const el of node.querySelectorAll(selector)) observeFrame(el)
+          }
+        }
+      })
+      observer.observe(document, { childList: true, subtree: true })
+      for (const el of frameElements()) observeFrame(el)
+      return () => {
+        observer.disconnect()
+        for (const [el, state] of observations) forgetFrame(el, state)
+      }
+    }
+
+    const loadSnapshot = (el) => {
+      const state = observations.get(el)
+      if (!state) {
+        const doc = safe(() => el.contentDocument)
+        return { loadState: !isPage(safe(() => doc.location.href)) ? 'unknown' : doc.readyState === 'complete' ? 'loaded' : 'loading' }
+      }
+      if (state.error) return { loadState: 'failed', error: state.error }
+      return { loadState: safe(() => el.isLoading()) ? 'loading' : state.loadState }
+    }
+
+    const describeFrames = () => {
+      for (const [el, state] of observations) if (!el.isConnected) forgetFrame(el, state)
+      return frameElements().map((el) => {
+        observeFrame(el)
         const kind = el.getAttribute('data-sidebar-browser-frame') === 'webview' ? 'webview' : 'iframe'
         const base = {
+          ...loadSnapshot(el),
           id: frameIdOf(el),
           kind,
           visible: isVisible(el),
@@ -124,21 +244,25 @@ window.__ModuleLoader__.load({
         }
         if (kind === 'webview') {
           const url = safe(() => (typeof el.getURL === 'function' ? el.getURL() : undefined))
-          base.url = typeof url === 'string' && url.length > 0 ? url.slice(0, 500) : null
+          const state = observations.get(el)
+          const current = (state.error || awaitingCommit(state)) && state.url ? state.url : url
+          base.url = isPage(current) ? current.slice(0, 500) : null
           const title = safe(() => (typeof el.getTitle === 'function' ? el.getTitle() : undefined))
           const pollutedTitle = typeof title === 'string' && title.startsWith(TITLE_TAG)
-          base.title = typeof title === 'string' && title.length > 0 && !pollutedTitle ? title.slice(0, 500) : null
-          base.scriptable = typeof el.executeJavaScript === 'function'
+          const active = !state.error && !awaitingCommit(state) && isPage(url)
+          base.title = active && typeof title === 'string' && !pollutedTitle && !title.startsWith('about:blank#') ? title.slice(0, 500) : null
+          base.scriptable = active && typeof el.executeJavaScript === 'function'
         } else {
           const doc = safe(() => el.contentDocument)
           if (doc) {
-            base.url = safe(() => (doc.location ? String(doc.location.href) : null)) ?? null
+            base.url = safe(() => (doc.location ? String(doc.location.href).slice(0, 500) : null)) ?? null
             base.title = typeof doc.title === 'string' && doc.title.length > 0 ? doc.title.slice(0, 500) : null
             base.scriptable = true
           }
         }
         return base
       })
+    }
 
     const findFrame = (frameId) => {
       const list = frameElements()
@@ -317,7 +441,12 @@ window.__ModuleLoader__.load({
         if (typeof el.executeJavaScript !== 'function') {
           throw new Error('webview scripting is unavailable in this build')
         }
+        checkLoad(el)
+        const revision = observations.get(el)?.revision
         return await withFrameQueue(el, async () => {
+          checkLoad(el)
+          if (revision !== observations.get(el)?.revision) throw new Error('page changed while command was queued')
+          if (awaitingCommit(observations.get(el))) throw new Error('navigation pending; use browser_wait before acting on this tab')
           const nonce = Math.random().toString(36).slice(2, 12) + Date.now().toString(36)
           const originalTitleRaw = getTitle(el)
           const originalTitle =
@@ -901,6 +1030,21 @@ window.__ModuleLoader__.load({
   return { scrollY: Math.round(pos), scrollHeight: Math.round(total) }
 })()`
 
+    // Resource Timing is a page-owned, finite history, not a network interceptor.
+    // Strip URL credentials, search and hash before the values leave the guest.
+    const resourcesCode = (limit) => `(() => {
+      const entries = performance.getEntriesByType('resource').filter(e => /^https?:/i.test(e.name))
+      return { total: entries.length, resources: entries.slice(-${limit}).map(e => {
+        const url = new URL(e.name)
+        return {
+          url: (url.origin + url.pathname).slice(0, 500),
+          type: String(e.initiatorType || 'other').slice(0, 40),
+          durationMs: Math.round(e.duration),
+          ...(e.responseStatus > 0 ? { status: e.responseStatus } : {})
+        }
+      }) }
+    })()`
+
     const waitCode = (selector, urlIncludes, textIncludes) => `(async () => {
   ${resolveSelectorHelper}
   const d = document
@@ -1074,24 +1218,33 @@ window.__ModuleLoader__.load({
           const deadline = Date.now() + 4000
           let matched = null
           while (Date.now() < deadline) {
-            await sleep(250)
+            await sleep(100)
             const fresh = describeFrames().filter((frame) => !before.has(frame.id))
-            matched = fresh.find((frame) => origin !== null && frame.url !== null && frame.url.startsWith(origin))
-              ?? fresh.find((frame) => frame.url !== null && !frame.url.startsWith('about:'))
-              ?? null
-            if (matched !== null) break
+            matched = fresh.find((frame) => frame.url === target)
+              ?? fresh.find((frame) => origin && safe(() => new URL(frame.url).origin) === origin)
+              ?? (fresh.length === 1 ? fresh[0] : null)
+            if (matched && (matched.loadState === 'failed' || matched.loadState === 'loaded' || matched.kind === 'iframe')) break
           }
-          if (matched === null) {
-            const fresh = describeFrames().filter((frame) => !before.has(frame.id))
-            if (fresh.length > 0) matched = fresh[fresh.length - 1]
-          }
-          if (matched !== null) lastTargetFrameId = matched.id
+          if (!matched) return { opened: false, loadState: 'unknown' }
+          lastTargetFrameId = matched.id
+          // Publish the new id before returning it: the next tool may use it immediately.
+          await reportState().catch(() => {})
           return {
-            summary: matched
-              ? `Opened ${target} in a new Sidebar Browser tab (frame id ${matched.id}).`
-              : `Opened ${target}; the tab is queued — run browser_status in a moment for its frame id.`,
-            ...(matched ? { frameId: matched.id, url: matched.url } : {}),
+            opened: true, frameId: matched.id, url: matched.url ?? target,
+            loadState: matched.loadState, error: matched.error,
           }
+        }
+        case 'console': {
+          const el = findFrame(command.frameId)
+          const state = observations.get(el)
+          if (!state) throw new Error('Console messages require a Desktop webview')
+          const filtered = state.messages.filter((item) => !args.level || item.level === args.level)
+          return { messages: filtered.slice(-args.limit), total: filtered.length, dropped: state.dropped }
+        }
+        case 'resources': {
+          const el = findFrame(command.frameId)
+          const limit = Math.max(1, Math.min(100, Math.floor(Number(args.limit)) || 20))
+          return jsonSafe(await evalInFrame(el, resourcesCode(limit)))
         }
         case 'read': {
           const el = findFrame(command.frameId)
@@ -1148,6 +1301,8 @@ window.__ModuleLoader__.load({
         }
         case 'wait': {
           const el = findFrame(command.frameId)
+          const state = observations.get(el)
+          const untilLoad = args.waitUntil === 'load'
           const timeoutMs = Math.max(500, Math.min(30_000, Number(args.timeoutMs) || 10_000))
           const selector = typeof args.selector === 'string' && args.selector.length > 0 ? args.selector : null
           const urlIncludes = typeof args.urlIncludes === 'string' && args.urlIncludes.length > 0 ? args.urlIncludes : null
@@ -1156,7 +1311,14 @@ window.__ModuleLoader__.load({
           const deadline = startedAt + timeoutMs
           let last = null
           while (Date.now() < deadline) {
-            if (!selector && !textIncludes && urlIncludes && kindOf(el) === 'webview') {
+            checkLoad(el)
+            if (!el.isConnected) throw new Error('target browser tab was closed while waiting')
+            const revision = state?.revision
+            if (awaitingCommit(state) || (untilLoad && loadSnapshot(el).loadState === 'loading')) {
+              await sleep(100)
+              continue
+            }
+            if (!untilLoad && !selector && !textIncludes && urlIncludes && kindOf(el) === 'webview') {
               const liveUrl = safe(() => (typeof el.getURL === 'function' ? el.getURL() : undefined))
               const liveTitle = getTitle(el)
               if (typeof liveUrl === 'string' && liveUrl.includes(urlIncludes)) {
@@ -1170,34 +1332,37 @@ window.__ModuleLoader__.load({
                 }
               }
             }
-            const remainingMs = Math.max(800, deadline - Date.now() + 500)
-            let probeTimedOut = false
+            const remainingMs = Math.max(1, deadline - Date.now())
             let probeTimer
+            let rejectProbe
             try {
               const raw = await Promise.race([
                 evalInFrame(el, waitCode(selector, urlIncludes, textIncludes)),
                 new Promise((_, reject) => {
-                  probeTimer = setTimeout(() => {
-                    probeTimedOut = true
-                    reject(new Error('wait probe timed out'))
-                  }, remainingMs)
+                  rejectProbe = reject
+                  state?.pending.add(reject)
+                  probeTimer = setTimeout(() => reject(new Error('wait probe timed out')), remainingMs)
                 }),
               ])
-              clearTimeout(probeTimer)
               last = jsonSafe(raw)
             } catch (probeError) {
-              clearTimeout(probeTimer)
+              last = null
               const msg = probeError instanceof Error ? probeError.message : String(probeError)
-              if (/cross-origin|unavailable in this build|not mounted/i.test(msg)) throw probeError
-              if (!probeTimedOut && !el.isConnected) {
-                throw new Error('target browser tab was closed while waiting')
-              }
+              if (/cross-origin|unavailable in this build|not mounted|^Page load failed|bridge stopped/i.test(msg)) throw probeError
+              if (!el.isConnected) throw new Error('target browser tab was closed while waiting')
+            } finally {
+              clearTimeout(probeTimer)
+              state?.pending.delete(rejectProbe)
             }
+            checkLoad(el)
+            if (state?.revision !== revision) continue
             if (last && last.error) throw new Error(last.error)
-            if (last && last.matched === true) return { ...last, waitedMs: Date.now() - startedAt }
+            const loaded = !untilLoad || (last?.readyState === 'complete' && isPage(last.url) && loadSnapshot(el).loadState !== 'loading')
+            if (loaded && last?.matched === true) return { ...last, waitedMs: Date.now() - startedAt }
             if (Date.now() + 250 >= deadline) break
             await sleep(250)
           }
+          checkLoad(el)
           return { ...(last ?? {}), matched: false, timedOut: true }
         }
         default:
@@ -1219,6 +1384,10 @@ window.__ModuleLoader__.load({
       if (!response.ok) throw new Error('HTTP ' + response.status)
       return response.json().catch(() => undefined)
     }
+
+    const reportState = (frames = describeFrames()) => post('/browser-bridge/state', {
+      clientId, version: 10, platform, frames: frames.slice(0, 96),
+    })
 
     const warned = new Set()
     const warnOnce = (message) => {
@@ -1279,6 +1448,8 @@ window.__ModuleLoader__.load({
         const stopLoop = (state, message) => {
           if (!state) return
           state.alive = false
+          state.stopWatching?.()
+          state.stopWatching = undefined
           if (state.timer !== undefined) clearTimeout(state.timer)
           if (state.beat !== undefined) clearInterval(state.beat)
           if (globalThis[LOOP_KEY] === state) delete globalThis[LOOP_KEY]
@@ -1294,7 +1465,7 @@ window.__ModuleLoader__.load({
           // already awaiting when dispose cleared its timer cannot schedule
           // another tick afterwards.
           const generation = prevGen + 1
-          const state = { epoch: myEpoch, generation, timer: undefined, beat: undefined, alive: true }
+          const state = { epoch: myEpoch, generation, timer: undefined, beat: undefined, alive: true, stopWatching: watchFrames() }
           globalThis[LOOP_KEY] = state
           const loop = async () => {
             if (page.epoch !== myEpoch || globalThis[LOOP_KEY] !== state) return
@@ -1302,7 +1473,7 @@ window.__ModuleLoader__.load({
             let stoppedByHost = false
             try {
               frames = describeFrames()
-              await post('/browser-bridge/state', { clientId, version: 9, platform, frames })
+              await reportState(frames)
               const query = '/browser-bridge/poll?clientId=' + encodeURIComponent(clientId) + '&cursor=' + String(cursor)
               const response = await fetch(query, { credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(5000) })
               // 404 means the host plugin was disabled and its routes are
@@ -1325,12 +1496,12 @@ window.__ModuleLoader__.load({
               if (message === 'HTTP 404') stoppedByHost = true
               else warnOnce('bridge loop error: ' + message)
             }
+            if (page.epoch !== myEpoch || globalThis[LOOP_KEY] !== state || !state.alive) return
             if (stoppedByHost) {
               page.hostGone = true
               stopLoop(state, 'host routes gone; poll loop stopped until the plugin is enabled again')
               return
             }
-            if (page.epoch !== myEpoch || globalThis[LOOP_KEY] !== state || !state.alive) return
             state.timer = setTimeout(loop, frames.length > 0 ? 400 : 1500)
           }
           void loop()
@@ -1342,12 +1513,7 @@ window.__ModuleLoader__.load({
               clearInterval(beat)
               return
             }
-            post('/browser-bridge/state', {
-              clientId,
-              version: 9,
-              platform,
-              frames: safe(() => describeFrames()) ?? [],
-            }).catch(() => {})
+            reportState(safe(() => describeFrames()) ?? []).catch(() => {})
           }, 1500)
           state.beat = beat
         }
@@ -1356,7 +1522,8 @@ window.__ModuleLoader__.load({
             startLoop()
             return () => {
               const running = globalThis[LOOP_KEY]
-              if (running) stopLoop(running)
+              if (page.epoch !== myEpoch) return
+              if (running?.epoch === myEpoch) stopLoop(running)
               // Re-arm unless a newer instance already owns the page, or the
               // host routes already 404'd (deliberate disable). startLoop
               // no-ops in both cases.

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Browser bridge",
-    "description": "Let agents read and control web pages open in the right Sidebar Browser panel (Desktop webview: full read, interactive elements, actions, and screenshots; Web iframe: same-origin pages and navigation)."
+    "description": "Let agents read and control Sidebar Browser tabs, wait for pages and inspect resource timings. Desktop also supports load error diagnostics, console messages and screenshots. Web page access is limited to same-origin frames."
   }
 }

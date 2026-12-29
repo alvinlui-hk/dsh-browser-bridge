@@ -1,6 +1,7 @@
 {
   "name": "@alvinlui-hk/dsh-browser-bridge",
-  "version": "2.3.0",
+  "version": "2.4.0",
+  "scripts": { "test": "node --test" },
   "type": "module",
   "description": "Let DeepSeek Harness agents read and control the web page open in the right Sidebar Browser tab (Desktop webview: full read/act/screenshot; Web iframe: same-origin read + navigation).",
   "license": "MIT",
